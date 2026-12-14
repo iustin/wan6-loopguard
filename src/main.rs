@@ -297,7 +297,15 @@ impl<'a> DaemonState<'a> {
 
         for (prefix, ra_metric) in &plan.metric_warnings {
             self.logger.log(&format!(
-                "WARNING: {prefix}/64 on {} has kernel/RA metric {ra_metric} <= guard metric {}; guard route will not take precedence",
+                "WARNING: skipping {prefix}/64 on {}: kernel/RA metric {ra_metric} <= guard metric {}",
+                self.cfg.interface, self.cfg.metric
+            ));
+        }
+
+        for (prefix, foreign_proto) in &plan.skipped_slot_conflicts {
+            let foreign_desc = self.protos.format_proto(*foreign_proto);
+            self.logger.log(&format!(
+                "WARNING: skipping {prefix}/64 on {}: non-owned route (proto {foreign_desc}) already occupies metric {}",
                 self.cfg.interface, self.cfg.metric
             ));
         }
@@ -306,22 +314,28 @@ impl<'a> DaemonState<'a> {
 
         // Install/replace desired routes first, then prune stale ones so
         // metric or type changes remain hitless.
-        for prefix in &plan.to_install {
+        for op in &plan.to_install {
+            let verb = if op.replace_existing {
+                "replace"
+            } else {
+                "add"
+            };
             if self.cfg.dry_run {
                 self.logger.log(&format!(
-                    "[dry-run] replace {} {prefix}/64 proto {proto_desc} metric {}",
-                    self.cfg.route_type, self.cfg.metric
+                    "[dry-run] {verb} {} {}/64 proto {proto_desc} metric {}",
+                    self.cfg.route_type, op.prefix, self.cfg.metric
                 ));
             } else {
-                client.replace_guard_route(
-                    *prefix,
+                client.install_guard_route(
+                    op.prefix,
                     self.cfg.route_type,
                     self.cfg.proto,
                     self.cfg.metric,
+                    op.replace_existing,
                 )?;
                 self.logger.log(&format!(
-                    "installed {} {prefix}/64 proto {proto_desc} metric {}",
-                    self.cfg.route_type, self.cfg.metric
+                    "installed {} {}/64 proto {proto_desc} metric {}",
+                    self.cfg.route_type, op.prefix, self.cfg.metric
                 ));
             }
         }

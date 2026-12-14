@@ -107,21 +107,36 @@ pub struct GatewayInfo {
     pub is_default: bool,
 }
 
+/// A planned guard route installation or in-place type replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallOp {
+    pub prefix: Ipv6Addr,
+    /// `true` when replacing an existing guard route already tagged with our
+    /// own protocol at the same metric (`NLM_F_CREATE | NLM_F_REPLACE`);
+    /// `false` for a brand-new slot (`NLM_F_CREATE | NLM_F_EXCL`) so the
+    /// kernel itself refuses to overwrite a foreign route.
+    pub replace_existing: bool,
+}
+
 /// Desired set of Netlink route operations to synchronize guard routes with
 /// current kernel state.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReconcilePlan {
-    /// Prefixes that need a guard route installed/replaced.
-    pub to_install: Vec<Ipv6Addr>,
+    /// Prefixes that need a guard route installed or replaced in place.
+    pub to_install: Vec<InstallOp>,
     /// Existing guard routes tagged with our protocol that are stale or
-    /// mismatched (wrong type/metric) and should be deleted.
+    /// mismatched in metric and should be deleted.
     pub to_delete: Vec<GuardRoute>,
     /// Matched prefixes skipped because a gateway on the same interface lies
     /// inside that `/64`.
     pub skipped_gateway_conflicts: Vec<(Ipv6Addr, Vec<Ipv6Addr>)>,
-    /// Matched prefixes whose kernel/RA metric is `<=` the configured guard
-    /// metric (guard route would not take precedence).
+    /// Matched prefixes skipped because the kernel/RA route metric is `<=`
+    /// the configured guard metric (guard could not take precedence and at
+    /// equal metric `NLM_F_REPLACE` would clobber the kernel route).
     pub metric_warnings: Vec<(Ipv6Addr, u32)>,
+    /// Matched prefixes skipped because a non-owned route already occupies
+    /// `(prefix/64, desired_metric)` in `RT_TABLE_MAIN`.
+    pub skipped_slot_conflicts: Vec<(Ipv6Addr, u8)>,
 }
 
 /// Returns `true` iff `addr` lies in the IANA IPv6 Global Unicast range `2000::/3`.
@@ -317,6 +332,44 @@ pub fn conflicting_gateways(prefix: Ipv6Addr, gateways: &[GatewayInfo]) -> Vec<I
     conflicts
 }
 
+/// Return the protocol ID of any non-`desired_proto` route in `RT_TABLE_MAIN`
+/// occupying `(prefix/64, desired_metric)` (ignoring SADR source-specific
+/// routes). Linux IPv6 FIB keys routes within a `(table, dst/plen)` node by
+/// metric alone, so installing at that metric would collide with it.
+fn foreign_route_at_slot(
+    routes: &[RouteMessage],
+    prefix: Ipv6Addr,
+    desired_metric: u32,
+    desired_proto: u8,
+) -> Option<u8> {
+    for msg in routes {
+        if msg.header.address_family != AddressFamily::Inet6
+            || !is_main_table(msg)
+            || msg.header.destination_prefix_length != 64
+            || msg.header.source_prefix_length != 0
+        {
+            continue;
+        }
+        let proto = u8::from(msg.header.protocol);
+        if proto == desired_proto {
+            continue;
+        }
+        let mut dst: Option<Ipv6Addr> = None;
+        let mut metric: Option<u32> = None;
+        for attr in &msg.attributes {
+            match attr {
+                RouteAttribute::Destination(RouteAddress::Inet6(addr)) => dst = Some(*addr),
+                RouteAttribute::Priority(prio) => metric = Some(*prio),
+                _ => {}
+            }
+        }
+        if dst.map(ipv6_prefix_64) == Some(prefix) && metric == Some(desired_metric) {
+            return Some(proto);
+        }
+    }
+    None
+}
+
 /// Compute a hitless reconciliation plan comparing active safe WAN `/64`
 /// prefixes against existing guard routes tagged with `desired_proto`.
 ///
@@ -364,7 +417,14 @@ pub fn compute_reconcile_plan(
             if let Some(m) = ra_metric {
                 if m <= desired_metric {
                     plan.metric_warnings.push((prefix, m));
+                    continue;
                 }
+            }
+            if let Some(foreign_proto) =
+                foreign_route_at_slot(routes, prefix, desired_metric, desired_proto)
+            {
+                plan.skipped_slot_conflicts.push((prefix, foreign_proto));
+                continue;
             }
             desired_prefixes.insert(prefix);
         }
@@ -377,11 +437,19 @@ pub fn compute_reconcile_plan(
         .collect();
 
     for prefix in &desired_prefixes {
-        let already_exact = existing_ours.iter().any(|g| {
-            g.prefix == *prefix && g.kind == desired_type && g.metric == Some(desired_metric)
-        });
-        if !already_exact {
-            plan.to_install.push(*prefix);
+        let existing_same_metric = existing_ours
+            .iter()
+            .find(|g| g.prefix == *prefix && g.metric == Some(desired_metric));
+        match existing_same_metric {
+            Some(g) if g.kind == desired_type => {}
+            Some(_) => plan.to_install.push(InstallOp {
+                prefix: *prefix,
+                replace_existing: true,
+            }),
+            None => plan.to_install.push(InstallOp {
+                prefix: *prefix,
+                replace_existing: false,
+            }),
         }
     }
 
@@ -651,7 +719,7 @@ mod tests {
                 main,
                 Some(1),
                 None,
-                Some(100),
+                Some(95),
             ),
             // New prefix needing guard
             make_v6_route(
@@ -695,21 +763,29 @@ mod tests {
             ),
         ];
 
-        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Blackhole, 100, 201);
+        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Blackhole, 95, 201);
 
-        assert_eq!(plan.to_install, vec![p_new]);
+        assert_eq!(
+            plan.to_install,
+            vec![InstallOp {
+                prefix: p_new,
+                replace_existing: false,
+            }]
+        );
         assert_eq!(plan.to_delete.len(), 1);
         assert_eq!(plan.to_delete[0].prefix, p_stale);
         assert!(plan.skipped_gateway_conflicts.is_empty());
         assert!(plan.metric_warnings.is_empty());
+        assert!(plan.skipped_slot_conflicts.is_empty());
     }
 
     #[test]
-    fn reconcile_detects_global_gateway_conflict_and_metric_warning() {
+    fn reconcile_skips_global_gateway_conflict_equal_ra_metric_and_foreign_slot() {
         let main = RouteHeader::RT_TABLE_MAIN;
         let p_conflict: Ipv6Addr = "2001:db8:4:9c00::".parse().unwrap();
         let gw_inside: Ipv6Addr = "2001:db8:4:9c00::1".parse().unwrap();
         let p_low_metric: Ipv6Addr = "2001:db8:4:9d00::".parse().unwrap();
+        let p_foreign_slot: Ipv6Addr = "2001:db8:4:9e00::".parse().unwrap();
 
         let routes = vec![
             make_v6_route(
@@ -730,6 +806,7 @@ mod tests {
                 Some(gw_inside),
                 Some(1024),
             ),
+            // RA metric == desired metric (95): must be skipped, not clobbered!
             make_v6_route(
                 Some((p_low_metric, 64)),
                 RouteType::Unicast,
@@ -737,18 +814,41 @@ mod tests {
                 main,
                 Some(10),
                 None,
-                Some(100),
+                Some(95),
+            ),
+            // Foreign proto static blackhole already at metric 95: must not be overwritten!
+            make_v6_route(
+                Some((p_foreign_slot, 64)),
+                RouteType::Unicast,
+                RouteProtocol::Kernel,
+                main,
+                Some(10),
+                None,
+                Some(256),
+            ),
+            make_v6_route(
+                Some((p_foreign_slot, 64)),
+                RouteType::BlackHole,
+                RouteProtocol::Static,
+                main,
+                Some(1),
+                None,
+                Some(95),
             ),
         ];
 
-        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Blackhole, 100, 201);
+        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Blackhole, 95, 201);
 
-        assert_eq!(plan.to_install, vec![p_low_metric]);
+        assert!(plan.to_install.is_empty());
         assert_eq!(
             plan.skipped_gateway_conflicts,
             vec![(p_conflict, vec![gw_inside])]
         );
-        assert_eq!(plan.metric_warnings, vec![(p_low_metric, 100)]);
+        assert_eq!(plan.metric_warnings, vec![(p_low_metric, 95)]);
+        assert_eq!(
+            plan.skipped_slot_conflicts,
+            vec![(p_foreign_slot, u8::from(RouteProtocol::Static))]
+        );
     }
 
     #[test]
@@ -778,9 +878,15 @@ mod tests {
             ),
         ];
 
-        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Unreachable, 100, 201);
+        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Unreachable, 95, 201);
 
-        assert_eq!(plan.to_install, vec![p]);
+        assert_eq!(
+            plan.to_install,
+            vec![InstallOp {
+                prefix: p,
+                replace_existing: false,
+            }]
+        );
         assert_eq!(plan.to_delete.len(), 1);
         assert_eq!(plan.to_delete[0].metric, Some(150));
         assert_eq!(plan.to_delete[0].kind, GuardRouteType::Blackhole);
@@ -801,7 +907,7 @@ mod tests {
                 None,
                 Some(256),
             ),
-            // Existing guard at the exact same metric 100, different type
+            // Existing guard at the exact same metric 95, different type
             make_v6_route(
                 Some((p, 64)),
                 RouteType::BlackHole,
@@ -809,13 +915,19 @@ mod tests {
                 main,
                 Some(1),
                 None,
-                Some(100),
+                Some(95),
             ),
         ];
 
-        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Unreachable, 100, 201);
+        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Unreachable, 95, 201);
 
-        assert_eq!(plan.to_install, vec![p]);
+        assert_eq!(
+            plan.to_install,
+            vec![InstallOp {
+                prefix: p,
+                replace_existing: true,
+            }]
+        );
         assert!(
             plan.to_delete.is_empty(),
             "same-metric type change must replace in place without deleting the new route"

@@ -7,7 +7,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 
 use netlink_packet_core::{
     NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
-    NLM_F_DUMP_INTR, NLM_F_REPLACE, NLM_F_REQUEST,
+    NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
 };
 use netlink_packet_route::link::LinkMessage;
 use netlink_packet_route::route::{
@@ -199,20 +199,28 @@ impl NetlinkClient {
         ))
     }
 
-    /// Install or idempotently replace a `/64` guard route (`blackhole` or
-    /// `unreachable`) in `RT_TABLE_MAIN`.
-    pub fn replace_guard_route(
+    /// Install a `/64` guard route (`blackhole` or `unreachable`) in
+    /// `RT_TABLE_MAIN`.
+    ///
+    /// Uses `NLM_F_CREATE | NLM_F_EXCL` for fresh slots so the kernel itself
+    /// refuses (`EEXIST`) to overwrite any foreign route occupying
+    /// `(prefix/64, metric)`, and `NLM_F_CREATE | NLM_F_REPLACE` only when
+    /// replacing an existing guard route already owned by our protocol.
+    pub fn install_guard_route(
         &mut self,
         prefix: Ipv6Addr,
         kind: GuardRouteType,
         proto: u8,
         metric: u32,
+        replace_existing: bool,
     ) -> io::Result<()> {
         let msg = build_guard_route_message(prefix, kind, proto, Some(metric));
-        self.send_ack(
-            RouteNetlinkMessage::NewRoute(msg),
-            NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK,
-        )
+        let flags = if replace_existing {
+            NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK
+        } else {
+            NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK
+        };
+        self.send_ack(RouteNetlinkMessage::NewRoute(msg), flags)
     }
 
     /// Delete a `/64` guard route from `RT_TABLE_MAIN`, treating `ESRCH`

@@ -140,11 +140,13 @@ Rather than keeping fragile in-memory shadow state of installed prefixes,
   - `RTA_OIF` matches the watched interface's current `ifindex` (tracked
     dynamically across PPPoE drops/reconnects), and neither `RTA_GATEWAY`
     nor `RTA_VIA` is present.
-- **Hitless updates:** Missing/changed guard routes are installed first
-  (`NLM_F_CREATE | NLM_F_REPLACE`), and stale or mismatched routes (e.g.,
-  from an old PPPoE prefix, a previous crash, or a changed `--metric` /
-  `--type`) are removed afterward. Active routes are never flushed
-  unnecessarily.
+- **Hitless, non-clobbering updates:** Fresh guard slots are installed
+  with `NLM_F_CREATE | NLM_F_EXCL` so the kernel itself rejects (`EEXIST`)
+  any accidental collision with a foreign route at `(prefix/64, metric)`;
+  `NLM_F_CREATE | NLM_F_REPLACE` is only used when replacing an existing
+  guard route already tagged with our own protocol at the same metric.
+  Stale or old-metric routes are removed afterward so metric or type
+  changes remain hitless.
 - **Safety guardrails:**
   1. **Link flags (`IFF_NOARP` / `IFF_POINTOPOINT`):** On broadcast
      Ethernet segments, Neighbor Discovery (NDP) handles unassigned
@@ -157,9 +159,10 @@ Rather than keeping fragile in-memory shadow state of installed prefixes,
      that interface falls inside the candidate `/64`. If so, it refuses to
      guard that `/64` and logs an error rather than breaking IPv6
      connectivity.
-  3. **Metric precedence warning:** If a matched kernel/RA `/64` route has
-     `metric <= METRIC`, `wan6-loopguard` logs a warning because the guard
-     route will not win over the kernel route.
+  3. **Metric & slot-collision guard:** If a matched kernel/RA `/64` route
+     has `metric <= METRIC` or any non-owned route already occupies
+     `(prefix/64, METRIC)` in `main`, `wan6-loopguard` logs a warning and
+     skips installing rather than clobbering the existing route.
 
 ---
 
