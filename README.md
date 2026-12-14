@@ -163,10 +163,13 @@ ping -6 -c 3 2606:4700:4700::1111
   Environment=TYPE=unreachable
   ```
 - **Multi-WAN routers:** If you run multiple template instances (e.g.,
-  `wan6-loopguard@ppp0` and `wan6-loopguard@ppp1`), assign a distinct
-  `PROTO` per instance via `systemctl edit` (for example `201` and `202`,
-  optionally adding both to `/etc/iproute2/rt_protos.d/wan6-loopguard.conf`)
-  so stopping one instance does not flush the other's routes.
+  `wan6-loopguard@ppp0` and `wan6-loopguard@ppp1`), you **must** assign a
+  distinct `PROTO` per instance via `systemctl edit` (for example `201`
+  and `202`, optionally adding both to
+  `/etc/iproute2/rt_protos.d/wan6-loopguard.conf`). Because each instance
+  prunes any guard routes tagged with its own `PROTO` that do not belong
+  to its watched interface, two instances sharing a `PROTO` will actively
+  delete each other's guard routes while running—not just on stop.
 - **Static LAN `/48` or `/56` companion route:** `wan6-loopguard` only
   manages dynamic WAN `/64` prefixes. If your ISP also routes a static LAN
   allocation (such as a `/48` or `/56`) to your router, add a high-metric

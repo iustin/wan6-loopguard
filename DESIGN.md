@@ -94,29 +94,42 @@ Sharing one socket for both jobs causes two classic Netlink bugs:
 `wan6-loopguard` avoids both cleanly by separating the two roles:
 
 1. **`monitor_sock`** (`src/netlink.rs`): Non-blocking `NETLINK_ROUTE`
-   socket bound to `RTMGRP_LINK | RTMGRP_IPV6_ROUTE` with a 1 MiB receive
-   buffer hint. It is **only** read inside the main `poll()` loop.
+   socket bound to `RTMGRP_LINK | RTMGRP_IPV6_ROUTE | RTMGRP_IPV6_IFADDR`
+   with a 1 MiB receive buffer requested via `SO_RCVBUFFORCE` (falling
+   back to `SO_RCVBUF` when unprivileged). It is **only** read inside the
+   main `poll()` loop.
 2. **`cmd_sock`** (`src/netlink.rs`): Blocking `NETLINK_ROUTE` socket with
-   **no** multicast subscriptions (`bind_auto()` + `NETLINK_EXT_ACK`). It
-   is **only** used for synchronous dumps (`RTM_GETLINK`, `RTM_GETROUTE`)
-   and route mutations (`RTM_NEWROUTE`, `RTM_DELROUTE`).
+   **no** multicast subscriptions (`bind_auto()`, `NETLINK_EXT_ACK`, and a
+   5-second `SO_RCVTIMEO`). It is **only** used for synchronous dumps
+   (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE`) and route mutations
+   (`RTM_NEWROUTE`, `RTM_DELROUTE`), peeking each datagram with
+   `MSG_PEEK | MSG_TRUNC` so responses are never truncated.
 
 ### Startup Ordering & Race Elimination
 
-1. Block `SIGINT` and `SIGTERM` via `sigprocmask` and open a `signalfd`.
+1. Block `SIGINT`, `SIGTERM`, and `SIGHUP` via `sigprocmask` and open a
+   `signalfd`.
 2. Open and bind **`monitor_sock` first**, so the kernel immediately begins
-   buffering any route or link changes.
+   buffering any route, address, or link changes.
 3. Open **`cmd_sock`** and run an initial full **reconciliation**.
-4. Enter `poll([monitor_sock, signalfd], -1)`:
-   - **`signalfd` readable:** Log shutdown, flush all IPv6 routes tagged
-     with `PROTO` via `cmd_sock`, and exit `0`.
-   - **`monitor_sock` readable:** Drain all queued datagrams (handling
-     multiple 4-byte-aligned Netlink messages per datagram). If any event
-     affects the watched interface's link state (`NewLink`/`DelLink` by
-     name or tracked `ifindex`) or its IPv6 `main`-table unicast routes,
-     run `reconcile()`.
-   - **`ENOBUFS` on `monitor_sock`:** Log a warning and immediately run
+4. Enter `poll([monitor_sock, signalfd], timeout_ms)`:
+   - **`signalfd` readable:** Log shutdown, flush all `/64`
+     `blackhole`/`unreachable` guard routes in `RT_TABLE_MAIN` tagged with
+     `PROTO` via `cmd_sock`, and exit `0` (or non-zero if cleanup failed).
+   - **`monitor_sock` readable or `POLLERR`:** Drain all queued datagrams
+     (handling multiple 4-byte-aligned Netlink messages per datagram, and
+     clearing `sk_err` on `ENOBUFS`). If any event affects the watched
+     interface's link state (`NewLink`/`DelLink` by name or tracked
+     `ifindex`), its IPv6 addresses (`NewAddress`/`DelAddress`), its IPv6
+     `main`-table unicast routes (including `RTA_MULTIPATH`), or an
+     external deletion of one of our own `PROTO` guard routes (filtering
+     out our own `cmd_sock` `nlmsg_pid`), run `reconcile()`.
+   - **`ENOBUFS` or truncated/corrupt frame on `monitor_sock`:** Drain
+     remaining buffered packets, log a warning, and immediately run
      `reconcile()` to resynchronize from kernel ground truth.
+   - **Retry backoff:** If a reconciliation pass fails transiently, the
+     `poll()` timeout schedules exponential backoff retries (1s up to 30s)
+     until a pass succeeds.
 
 ---
 
@@ -134,12 +147,19 @@ Rather than keeping fragile in-memory shadow state of installed prefixes,
     `Unreachable`, `Local`, `Anycast`, `Broadcast`, and `Multicast`.
   - `rtm_protocol` is `RTPROT_KERNEL` or `RTPROT_RA`—never overriding
     static or dynamic-routing-daemon prefixes.
-  - `destination_prefix_length == 64` and destination is in `2000::/3`
+  - `destination_prefix_length == 64`, `source_prefix_length == 0`
+    (excluding SADR source-specific routes), and destination in `2000::/3`
     (`(octets[0] & 0xe0) == 0x20`)—excluding `20::/64`, `fe80::/64`,
     `fc00::/7`, `ff00::/8`, and `::/0`.
   - `RTA_OIF` matches the watched interface's current `ifindex` (tracked
     dynamically across PPPoE drops/reconnects), and neither `RTA_GATEWAY`
     nor `RTA_VIA` is present.
+  - **Off-link (`L=0`) RAs:** In addition to on-link `/64` routes,
+    `reconcile()` inspects dynamic (non-permanent, non-tentative) global
+    unicast `/64` IPv6 addresses (`RTM_GETADDR` / `RTMGRP_IPV6_IFADDR`) on
+    the watched interface so ISPs advertising `L=0` RAs (which create a
+    SLAAC address without a `/64` prefix route, looping via `default`) are
+    guarded seamlessly as well.
 - **Hitless, non-clobbering updates:** Fresh guard slots are installed
   with `NLM_F_CREATE | NLM_F_EXCL` so the kernel itself rejects (`EEXIST`)
   any accidental collision with a foreign route at `(prefix/64, metric)`;
@@ -188,10 +208,10 @@ static routes.
   `rip`, `eigrp`) by both number and name so cleanup can never touch
   system or routing-daemon routes.
 - **`rt_protos.d/*.conf` loading:** `wan6-loopguard` mirrors `iproute2`
-  6.x lookup order (`/usr/share/iproute2/rt_protos`,
-  `/usr/share/iproute2/rt_protos.d/*.conf`, `/etc/iproute2/rt_protos`,
-  `/etc/iproute2/rt_protos.d/*.conf`), ignoring non-`.conf` files and
-  letting `/etc` override `/usr/share`.
+  6.x precedence: if `/etc/iproute2/rt_protos` exists it is loaded instead
+  of `/usr/share/iproute2/rt_protos`, followed by
+  `/usr/share/iproute2/rt_protos.d/*.conf` and
+  `/etc/iproute2/rt_protos.d/*.conf` (ignoring non-`.conf` files).
 
 ---
 
@@ -203,11 +223,15 @@ Modifying Linux routing tables requires only `CAP_NET_ADMIN`—not full
 - `DynamicUser=yes` (ephemeral unprivileged UID/GID)
 - `CapabilityBoundingSet=CAP_NET_ADMIN` + `AmbientCapabilities=CAP_NET_ADMIN`
 - `NoNewPrivileges=yes`
-- `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`
+- `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
+  `PrivateDevices=yes`, `ProtectClock=yes`, `ProtectHostname=yes`,
+  `ProtectProc=invisible`
 - `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`,
-  `ProtectControlGroups=yes`
-- `RestrictAddressFamilies=AF_NETLINK` (cannot open IP/TCP/UDP/Unix
-  network sockets)
+  `ProtectControlGroups=yes`, `RestrictNamespaces=yes`,
+  `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`
+- `RestrictAddressFamilies=AF_NETLINK`, `SystemCallArchitectures=native`,
+  `SystemCallFilter=@system-service` (cannot open IP/TCP/UDP/Unix network
+  sockets or bypass seccomp via compat syscalls)
 
 In addition to `wan6-loopguard`'s own `signalfd` cleanup on `SIGTERM`,
 `ExecStopPost=-/usr/local/sbin/wan6-loopguard --flush -p ${PROTO}` acts
