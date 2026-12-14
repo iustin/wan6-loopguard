@@ -142,7 +142,7 @@ ping -6 -c 3 2606:4700:4700::1111
 | `-i, --interface <iface>` | `ppp0` | Point-to-point / `NOARP` WAN interface to watch. |
 | `-t, --type <type>` | `blackhole` | `blackhole` (silent drop) or `unreachable` (ICMPv6 error per RFC 6164). |
 | `-m, --metric <num>` | `100` | Route metric (`>= 1`); must be lower than the kernel RA `/64` metric (typically `256`). |
-| `-p, --proto <id\|name>` | `201` | Dedicated `iproute2` protocol ID or name. Reserved protocols (`0`, `1`, `2`, `3`, `4`, `9`) are rejected. |
+| `-p, --proto <id\|name>` | `201` | Dedicated `iproute2` protocol ID or name. Reserved kernel and routing-daemon protocols (`kernel`, `static`, `ra`, `dhcp`, `bird`, `bgp`, etc.) are rejected. |
 | `-n, --dry-run` | off | Log intended route operations without modifying the routing table. |
 | `-f, --force` | off | Allow running on interfaces lacking `IFF_NOARP` and `IFF_POINTOPOINT`. |
 | `--diagnose` | off | Print read-only diagnostic status for links and `/64` prefixes and exit. |

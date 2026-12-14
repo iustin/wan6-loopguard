@@ -11,16 +11,35 @@ use std::path::{Path, PathBuf};
 /// `uapi/linux/rtnetlink.h` and `iproute2`'s `rt_protos` table.
 pub const DEFAULT_PROTO: u8 = 201;
 
-/// Kernel / standard route protocols that must never be used as a guard
-/// protocol, because cleanup flushes all IPv6 routes matching the configured
-/// protocol ID.
+/// Kernel and standard routing-daemon protocols (from Linux
+/// `uapi/linux/rtnetlink.h` and `iproute2`'s `rt_protos`) that must not be
+/// used as a guard protocol, because cleanup/reconciliation deletes guard
+/// routes tagged with the configured protocol ID.
 const RESERVED_PROTOS: &[(u8, &str)] = &[
     (0, "unspec"),
     (1, "redirect"),
     (2, "kernel"),
     (3, "boot"),
     (4, "static"),
+    (8, "gated"),
     (9, "ra"),
+    (10, "mrt"),
+    (11, "zebra"),
+    (12, "bird"),
+    (13, "dnrouted"),
+    (14, "xorp"),
+    (15, "ntk"),
+    (16, "dhcp"),
+    (17, "mrouted"),
+    (18, "keepalived"),
+    (42, "babel"),
+    (84, "ovn"),
+    (99, "openr"),
+    (186, "bgp"),
+    (187, "isis"),
+    (188, "ospf"),
+    (189, "rip"),
+    (192, "eigrp"),
 ];
 
 /// Mapping between numeric route protocol IDs and symbolic iproute2 names.
@@ -275,12 +294,22 @@ mod tests {
             "3",
             "4",
             "9",
+            "11",
+            "12",
+            "16",
+            "42",
+            "186",
             "unspec",
             "redirect",
             "kernel",
             "boot",
             "static",
             "ra",
+            "zebra",
+            "bird",
+            "dhcp",
+            "babel",
+            "bgp",
             "256",
             "-1",
             "",

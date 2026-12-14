@@ -176,9 +176,12 @@ static routes.
   defaults to `201` so it stays cleanly out of the way of kernel and
   routing-daemon protocols.
 - **Reserved protocol rejection:** `src/rt_protos.rs` explicitly rejects
-  `0` (`unspec`), `1` (`redirect`), `2` (`kernel`), `3` (`boot`), `4`
-  (`static`), and `9` (`ra`) by both number and name so exit cleanup can
-  never flush system routes.
+  kernel and well-known routing-daemon protocols from Linux `rtnetlink.h`
+  and `iproute2` (`unspec`, `redirect`, `kernel`, `boot`, `static`, `ra`,
+  `gated`, `mrt`, `zebra`, `bird`, `dnrouted`, `xorp`, `ntk`, `dhcp`,
+  `mrouted`, `keepalived`, `babel`, `ovn`, `openr`, `bgp`, `isis`, `ospf`,
+  `rip`, `eigrp`) by both number and name so cleanup can never touch
+  system or routing-daemon routes.
 - **`rt_protos.d/*.conf` loading:** `wan6-loopguard` mirrors `iproute2`
   6.x lookup order (`/usr/share/iproute2/rt_protos`,
   `/usr/share/iproute2/rt_protos.d/*.conf`, `/etc/iproute2/rt_protos`,
