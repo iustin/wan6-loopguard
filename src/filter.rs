@@ -386,10 +386,14 @@ pub fn compute_reconcile_plan(
     }
 
     for guard in existing_ours {
-        let keep = desired_prefixes.contains(&guard.prefix)
-            && guard.kind == desired_type
-            && guard.metric == Some(desired_metric);
-        if !keep {
+        // When `guard.prefix` is still desired at the same metric (even if
+        // `kind` changed, e.g. blackhole <-> unreachable), `RTM_NEWROUTE` with
+        // `NLM_F_REPLACE` overwrites the `(prefix/64, metric)` slot in place.
+        // Scheduling a delete here would remove the newly installed route
+        // because Linux IPv6 `RTM_DELROUTE` does not filter on `rtm_type`.
+        let same_slot_active =
+            desired_prefixes.contains(&guard.prefix) && guard.metric == Some(desired_metric);
+        if !same_slot_active {
             plan.to_delete.push(guard);
         }
     }
@@ -780,6 +784,42 @@ mod tests {
         assert_eq!(plan.to_delete.len(), 1);
         assert_eq!(plan.to_delete[0].metric, Some(150));
         assert_eq!(plan.to_delete[0].kind, GuardRouteType::Blackhole);
+    }
+
+    #[test]
+    fn reconcile_replaces_in_place_when_only_type_changes_at_same_metric() {
+        let main = RouteHeader::RT_TABLE_MAIN;
+        let p: Ipv6Addr = "2001:db8:1::".parse().unwrap();
+
+        let routes = vec![
+            make_v6_route(
+                Some((p, 64)),
+                RouteType::Unicast,
+                RouteProtocol::Kernel,
+                main,
+                Some(10),
+                None,
+                Some(256),
+            ),
+            // Existing guard at the exact same metric 100, different type
+            make_v6_route(
+                Some((p, 64)),
+                RouteType::BlackHole,
+                RouteProtocol::Other(201),
+                main,
+                Some(1),
+                None,
+                Some(100),
+            ),
+        ];
+
+        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Unreachable, 100, 201);
+
+        assert_eq!(plan.to_install, vec![p]);
+        assert!(
+            plan.to_delete.is_empty(),
+            "same-metric type change must replace in place without deleting the new route"
+        );
     }
 
     #[test]
