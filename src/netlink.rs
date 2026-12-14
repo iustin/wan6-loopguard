@@ -58,6 +58,13 @@ pub enum MonitorError {
     /// Kernel dropped one or more multicast notifications (`ENOBUFS`).
     /// Callers should trigger a full state reconciliation.
     Overflow,
+    /// A monitor datagram exceeded the receive buffer (`MSG_TRUNC`).
+    Truncated(usize),
+    /// One or more monitor frames could not be framed or decoded cleanly.
+    Decode {
+        msg_type: Option<u16>,
+        detail: String,
+    },
     Io(io::Error),
 }
 
@@ -85,13 +92,16 @@ impl MonitorSocket {
 
     /// Drain all currently queued Netlink datagrams without blocking.
     ///
-    /// On `ENOBUFS` or datagram truncation (`MSG_TRUNC`), continues draining
-    /// any remaining queued datagrams before returning `MonitorError::Overflow`
-    /// so the caller's subsequent resync sees a clean socket.
+    /// On `ENOBUFS`, datagram truncation (`MSG_TRUNC`), or a frame decode
+    /// error, continues draining any remaining queued datagrams before
+    /// returning the error so the caller's subsequent resync sees a clean
+    /// socket.
     pub fn drain_events(&self) -> Result<Vec<MonitorEvent>, MonitorError> {
         let mut events = Vec::new();
         let mut buf = vec![0u8; RECV_BUF_SIZE];
         let mut overflowed = false;
+        let mut truncated: Option<usize> = None;
+        let mut decode_err: Option<(Option<u16>, String)> = None;
 
         loop {
             let mut slice = buf.as_mut_slice();
@@ -101,12 +111,13 @@ impl MonitorSocket {
                         break;
                     }
                     if n > buf.len() {
-                        // Datagram was truncated; force a full resync after draining.
-                        overflowed = true;
+                        truncated.get_or_insert(n);
                         continue;
                     }
-                    if !overflowed && !parse_monitor_datagram(&buf[..n], &mut events) {
-                        overflowed = true;
+                    if !overflowed && truncated.is_none() {
+                        if let Err(err) = parse_monitor_datagram(&buf[..n], &mut events) {
+                            decode_err.get_or_insert(err);
+                        }
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -120,6 +131,12 @@ impl MonitorSocket {
 
         if overflowed {
             return Err(MonitorError::Overflow);
+        }
+        if let Some(size) = truncated {
+            return Err(MonitorError::Truncated(size));
+        }
+        if let Some((msg_type, detail)) = decode_err {
+            return Err(MonitorError::Decode { msg_type, detail });
         }
 
         Ok(events)
@@ -616,22 +633,34 @@ fn next_nlmsg_frame(data: &[u8], offset: usize) -> Option<(&[u8], usize)> {
     Some((&slice[..raw_len], next_offset))
 }
 
-/// Parse all Netlink messages in a monitor datagram. Returns `false` if any
-/// frame could not be framed or decoded cleanly (signaling the caller to
-/// resync from kernel ground truth).
-fn parse_monitor_datagram(data: &[u8], out: &mut Vec<MonitorEvent>) -> bool {
+/// Parse all Netlink messages in a monitor datagram. Returns `Err` with the
+/// first failing `(nlmsg_type, detail)` if any frame could not be framed or
+/// decoded cleanly (signaling the caller to resync from kernel ground truth).
+fn parse_monitor_datagram(
+    data: &[u8],
+    out: &mut Vec<MonitorEvent>,
+) -> Result<(), (Option<u16>, String)> {
     let mut offset = 0usize;
-    let mut all_ok = true;
+    let mut first_err: Option<(Option<u16>, String)> = None;
 
     while offset < data.len() {
         let Some((frame, next_offset)) = next_nlmsg_frame(data, offset) else {
-            return false;
+            return Err(first_err.unwrap_or_else(|| {
+                (
+                    None,
+                    format!("malformed nlmsg frame at offset {offset}/{}", data.len()),
+                )
+            }));
         };
         offset = next_offset;
 
-        let Ok(msg) = NetlinkMessage::<RouteNetlinkMessage>::deserialize(frame) else {
-            all_ok = false;
-            continue;
+        let msg = match NetlinkMessage::<RouteNetlinkMessage>::deserialize(frame) {
+            Ok(msg) => msg,
+            Err(err) => {
+                let msg_type = u16::from_ne_bytes([frame[4], frame[5]]);
+                first_err.get_or_insert_with(|| (Some(msg_type), err.to_string()));
+                continue;
+            }
         };
 
         if let NetlinkPayload::InnerMessage(inner) = msg.payload {
@@ -666,7 +695,10 @@ fn parse_monitor_datagram(data: &[u8], out: &mut Vec<MonitorEvent>) -> bool {
         }
     }
 
-    all_ok
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -691,7 +723,7 @@ mod tests {
         pkt.serialize(&mut buf);
 
         let mut events = Vec::new();
-        parse_monitor_datagram(&buf, &mut events);
+        assert!(parse_monitor_datagram(&buf, &mut events).is_ok());
         assert_eq!(events.len(), 1);
         match &events[0] {
             MonitorEvent::NewRoute(route) => {
@@ -734,7 +766,7 @@ mod tests {
         pkt2.serialize(&mut combined[len1..len1 + len2]);
 
         let mut events = Vec::new();
-        assert!(parse_monitor_datagram(&combined, &mut events));
+        assert!(parse_monitor_datagram(&combined, &mut events).is_ok());
         assert_eq!(events.len(), 2);
         assert!(matches!(events[0], MonitorEvent::NewRoute(_)));
         assert!(matches!(events[1], MonitorEvent::DelRoute { .. }));
@@ -788,17 +820,24 @@ mod tests {
     }
 
     #[test]
-    fn monitor_parser_rejects_malformed_nlmsg_lengths() {
+    fn monitor_parser_rejects_malformed_nlmsg_lengths_and_reports_type() {
         let mut events = Vec::new();
         // Zero length
-        assert!(!parse_monitor_datagram(&[0u8; 16], &mut events));
+        assert!(parse_monitor_datagram(&[0u8; 16], &mut events).is_err());
         // Length smaller than header (12 < 16)
         let mut short = [0u8; 16];
         short[0..4].copy_from_slice(&12u32.to_ne_bytes());
-        assert!(!parse_monitor_datagram(&short, &mut events));
+        assert!(parse_monitor_datagram(&short, &mut events).is_err());
         // Length exceeding datagram size
         let mut huge = [0u8; 16];
         huge[0..4].copy_from_slice(&u32::MAX.to_ne_bytes());
-        assert!(!parse_monitor_datagram(&huge, &mut events));
+        assert!(parse_monitor_datagram(&huge, &mut events).is_err());
+
+        // Valid frame length with unknown message type reports nlmsg_type
+        let mut unknown = [0u8; 20];
+        unknown[0..4].copy_from_slice(&20u32.to_ne_bytes());
+        unknown[4..6].copy_from_slice(&999u16.to_ne_bytes());
+        let (msg_type, _detail) = parse_monitor_datagram(&unknown, &mut events).unwrap_err();
+        assert_eq!(msg_type, Some(999));
     }
 }

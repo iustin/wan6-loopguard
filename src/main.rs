@@ -657,6 +657,21 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
                     logger.log("warning: RTNETLINK receive buffer overflow (ENOBUFS); resyncing");
                     needs_reconcile = true;
                 }
+                Err(MonitorError::Truncated(size)) => {
+                    logger.log(&format!(
+                        "warning: RTNETLINK monitor datagram truncated ({size} bytes); resyncing"
+                    ));
+                    needs_reconcile = true;
+                }
+                Err(MonitorError::Decode { msg_type, detail }) => {
+                    let type_desc = msg_type
+                        .map(|t| format!("nlmsg_type={t}"))
+                        .unwrap_or_else(|| "framing".to_string());
+                    logger.log(&format!(
+                        "warning: RTNETLINK monitor decode error ({type_desc}: {detail}); resyncing"
+                    ));
+                    needs_reconcile = true;
+                }
                 Err(MonitorError::Io(err)) => {
                     logger.log(&format!("error: RTNETLINK monitor read failed: {err}"));
                     break;
