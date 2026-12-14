@@ -2,6 +2,9 @@
 // Copyright (C) 2026 Iustin Pop
 
 use std::fmt;
+use std::str::FromStr;
+
+use gumdrop::Options;
 
 use crate::rt_protos::{ProtoTable, DEFAULT_PROTO};
 
@@ -31,11 +34,40 @@ impl fmt::Display for GuardRouteType {
     }
 }
 
+impl FromStr for GuardRouteType {
+    type Err = String;
+
+    fn from_str(val: &str) -> Result<Self, Self::Err> {
+        match val {
+            "blackhole" => Ok(Self::Blackhole),
+            "unreachable" => Ok(Self::Unreachable),
+            _ => Err(format!(
+                "invalid route type '{val}' (expected 'blackhole' or 'unreachable')"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMode {
     Auto,
     Always,
     Never,
+}
+
+impl FromStr for ColorMode {
+    type Err = String;
+
+    fn from_str(val: &str) -> Result<Self, Self::Err> {
+        match val {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            _ => Err(format!(
+                "invalid color mode '{val}' (expected 'auto', 'always', or 'never')"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +103,83 @@ pub enum Action {
     Version,
 }
 
+#[derive(Debug, Options)]
+struct RawOptions {
+    #[options(
+        short = "i",
+        long = "interface",
+        meta = "IFACE",
+        help = "WAN interface to watch (default: ppp0)"
+    )]
+    interface: Option<String>,
+
+    #[options(
+        short = "t",
+        long = "type",
+        meta = "TYPE",
+        help = "route type: blackhole or unreachable (default: blackhole)"
+    )]
+    route_type: Option<GuardRouteType>,
+
+    #[options(
+        short = "m",
+        long = "metric",
+        meta = "NUM",
+        help = "route metric, positive integer (default: 95)"
+    )]
+    metric: Option<String>,
+
+    #[options(
+        short = "p",
+        long = "proto",
+        meta = "ID|NAME",
+        help = "route protocol ID or rt_protos name (default: 201)"
+    )]
+    proto: Option<String>,
+
+    #[options(
+        short = "n",
+        long = "dry-run",
+        help = "log intended route actions without modifying routes"
+    )]
+    dry_run: bool,
+
+    #[options(
+        short = "f",
+        long = "force",
+        help = "allow interfaces lacking IFF_NOARP and IFF_POINTOPOINT"
+    )]
+    force: bool,
+
+    #[options(
+        no_short,
+        long = "diagnose",
+        help = "inspect interfaces, prefixes, gateways, and guard status"
+    )]
+    diagnose: bool,
+
+    #[options(
+        no_short,
+        long = "flush",
+        help = "remove /64 blackhole/unreachable guard routes for --proto and exit"
+    )]
+    flush: bool,
+
+    #[options(
+        no_short,
+        long = "color",
+        meta = "MODE",
+        help = "color for --diagnose: auto, always, never (default: auto)"
+    )]
+    color: Option<ColorMode>,
+
+    #[options(short = "h", long = "help", help = "print this help message and exit")]
+    help: bool,
+
+    #[options(short = "V", long = "version", help = "print version and exit")]
+    version: bool,
+}
+
 pub fn usage() -> String {
     format!(
         "\
@@ -80,18 +189,8 @@ Prevent IPv6 WAN /64 ping-pong routing loops on NOARP / point-to-point
 interfaces (RFC 6164 Section 5.1) by maintaining lower-metric blackhole or
 unreachable routes via RTNETLINK.
 
-Options:
-  -i, --interface <iface>   WAN interface to watch (default: {DEFAULT_INTERFACE})
-  -t, --type <type>         Route type: blackhole or unreachable (default: blackhole)
-  -m, --metric <num>        Route metric, positive integer (default: {DEFAULT_METRIC})
-  -p, --proto <id|name>     Route protocol ID or rt_protos name (default: {DEFAULT_PROTO})
-  -n, --dry-run             Log intended route actions without modifying routes
-  -f, --force               Allow interfaces lacking IFF_NOARP and IFF_POINTOPOINT
-      --diagnose            Inspect interfaces, prefixes, gateways, and guard status
-      --flush               Remove /64 blackhole/unreachable guard routes for --proto and exit
-      --color <mode>        Color for --diagnose: auto, always, never (default: auto)
-  -h, --help                Print this help message and exit
-  -V, --version             Print version and exit"
+{}",
+        RawOptions::usage()
     )
 }
 
@@ -100,180 +199,80 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut interface: Option<String> = None;
-    let mut route_type: Option<GuardRouteType> = None;
-    let mut metric: Option<u32> = None;
-    let mut proto = DEFAULT_PROTO;
-    let mut dry_run = false;
-    let mut force = false;
-    let mut diagnose = false;
-    let mut flush = false;
-    let mut color: Option<ColorMode> = None;
+    let raw_args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let opts = RawOptions::parse_args_default(&raw_args).map_err(|e| e.to_string())?;
 
-    let mut iter = args.into_iter();
-    while let Some(raw) = iter.next() {
-        let arg = raw.as_ref();
-        match arg {
-            "--" => {
-                if let Some(pos) = iter.next() {
-                    return Err(format!("unexpected positional argument '{}'", pos.as_ref()));
-                }
-                break;
-            }
-            "-h" | "--help" => return Ok(Action::Help),
-            "-V" | "--version" => return Ok(Action::Version),
-            "-n" | "--dry-run" => dry_run = true,
-            "-f" | "--force" => force = true,
-            "--diagnose" => diagnose = true,
-            "--flush" => flush = true,
-            "-i" | "--interface" => {
-                let val = next_value(&mut iter, arg)?;
-                validate_interface(&val)?;
-                interface = Some(val);
-            }
-            "-t" | "--type" => {
-                let val = next_value(&mut iter, arg)?;
-                route_type = Some(parse_route_type(&val)?);
-            }
-            "-m" | "--metric" => {
-                let val = next_value(&mut iter, arg)?;
-                metric = Some(parse_metric(&val)?);
-            }
-            "-p" | "--proto" => {
-                let val = next_value(&mut iter, arg)?;
-                proto = protos.resolve_safe_proto(&val)?;
-            }
-            "--color" => {
-                let val = next_value(&mut iter, arg)?;
-                color = Some(parse_color(&val)?);
-            }
-            _ if arg.starts_with("--") => {
-                if let Some((flag, val)) = arg.split_once('=') {
-                    match flag {
-                        "--interface" => {
-                            validate_interface(val)?;
-                            interface = Some(val.to_string());
-                        }
-                        "--type" => route_type = Some(parse_route_type(val)?),
-                        "--metric" => metric = Some(parse_metric(val)?),
-                        "--proto" => proto = protos.resolve_safe_proto(val)?,
-                        "--color" => color = Some(parse_color(val)?),
-                        "--dry-run" | "--force" | "--diagnose" | "--flush" | "--help"
-                        | "--version" => {
-                            return Err(format!("option '{flag}' does not take a value"));
-                        }
-                        _ => return Err(format!("unknown option '{flag}'")),
-                    }
-                } else {
-                    return Err(format!("unknown option '{arg}'"));
-                }
-            }
-            _ if arg.starts_with('-') && arg.len() > 2 => {
-                let mut chars = arg[1..].chars();
-                while let Some(ch) = chars.next() {
-                    let rest = chars.as_str();
-                    match ch {
-                        'n' => dry_run = true,
-                        'f' => force = true,
-                        'h' => return Ok(Action::Help),
-                        'V' => return Ok(Action::Version),
-                        'i' => {
-                            let val = take_attached_or_next(rest, &mut iter, "-i")?;
-                            validate_interface(&val)?;
-                            interface = Some(val);
-                            break;
-                        }
-                        't' => {
-                            let val = take_attached_or_next(rest, &mut iter, "-t")?;
-                            route_type = Some(parse_route_type(&val)?);
-                            break;
-                        }
-                        'm' => {
-                            let val = take_attached_or_next(rest, &mut iter, "-m")?;
-                            metric = Some(parse_metric(&val)?);
-                            break;
-                        }
-                        'p' => {
-                            let val = take_attached_or_next(rest, &mut iter, "-p")?;
-                            proto = protos.resolve_safe_proto(&val)?;
-                            break;
-                        }
-                        _ => return Err(format!("unknown option '-{ch}'")),
-                    }
-                }
-            }
-            _ if arg.starts_with('-') => return Err(format!("unknown option '{arg}'")),
-            _ => return Err(format!("unexpected positional argument '{arg}'")),
-        }
+    if opts.help {
+        return Ok(Action::Help);
+    }
+    if opts.version {
+        return Ok(Action::Version);
     }
 
-    if diagnose && flush {
+    if let Some(ref iface) = opts.interface {
+        validate_interface(iface)?;
+    }
+
+    let metric = match opts.metric {
+        Some(ref val) => Some(parse_metric(val)?),
+        None => None,
+    };
+
+    let proto = match opts.proto {
+        Some(ref val) => protos.resolve_safe_proto(val)?,
+        None => DEFAULT_PROTO,
+    };
+
+    if opts.diagnose && opts.flush {
         return Err("--diagnose and --flush cannot be used together".to_string());
     }
 
-    if diagnose {
-        if route_type.is_some() || dry_run || force {
+    if opts.diagnose {
+        if opts.route_type.is_some() || opts.dry_run || opts.force {
             return Err(
                 "--type, --dry-run, and --force cannot be used with --diagnose".to_string(),
             );
         }
         return Ok(Action::Diagnose(DiagnoseConfig {
-            interface,
+            interface: opts.interface,
             metric: metric.unwrap_or(DEFAULT_METRIC),
             proto,
-            color: color.unwrap_or(ColorMode::Auto),
+            color: opts.color.unwrap_or(ColorMode::Auto),
         }));
     }
 
-    if flush {
-        if interface.is_some()
-            || route_type.is_some()
+    if opts.flush {
+        if opts.interface.is_some()
+            || opts.route_type.is_some()
             || metric.is_some()
-            || force
-            || color.is_some()
+            || opts.force
+            || opts.color.is_some()
         {
             return Err(
                 "--flush only accepts --proto and --dry-run (not --interface, --type, --metric, --force, or --color)"
                     .to_string(),
             );
         }
-        return Ok(Action::Flush(FlushConfig { proto, dry_run }));
+        return Ok(Action::Flush(FlushConfig {
+            proto,
+            dry_run: opts.dry_run,
+        }));
     }
 
-    if color.is_some() {
+    if opts.color.is_some() {
         return Err("--color is only valid with --diagnose".to_string());
     }
 
     Ok(Action::Run(Config {
-        interface: interface.unwrap_or_else(|| DEFAULT_INTERFACE.to_string()),
-        route_type: route_type.unwrap_or(GuardRouteType::Blackhole),
+        interface: opts
+            .interface
+            .unwrap_or_else(|| DEFAULT_INTERFACE.to_string()),
+        route_type: opts.route_type.unwrap_or(GuardRouteType::Blackhole),
         metric: metric.unwrap_or(DEFAULT_METRIC),
         proto,
-        dry_run,
-        force,
+        dry_run: opts.dry_run,
+        force: opts.force,
     }))
-}
-
-fn next_value<I, S>(iter: &mut I, flag: &str) -> Result<String, String>
-where
-    I: Iterator<Item = S>,
-    S: AsRef<str>,
-{
-    iter.next()
-        .map(|s| s.as_ref().to_string())
-        .ok_or_else(|| format!("option '{flag}' requires an argument"))
-}
-
-fn take_attached_or_next<I, S>(rest: &str, iter: &mut I, flag: &str) -> Result<String, String>
-where
-    I: Iterator<Item = S>,
-    S: AsRef<str>,
-{
-    if !rest.is_empty() {
-        Ok(rest.to_string())
-    } else {
-        next_value(iter, flag)
-    }
 }
 
 fn validate_interface(iface: &str) -> Result<(), String> {
@@ -295,32 +294,11 @@ fn validate_interface(iface: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_route_type(val: &str) -> Result<GuardRouteType, String> {
-    match val {
-        "blackhole" => Ok(GuardRouteType::Blackhole),
-        "unreachable" => Ok(GuardRouteType::Unreachable),
-        _ => Err(format!(
-            "invalid route type '{val}' (expected 'blackhole' or 'unreachable')"
-        )),
-    }
-}
-
 fn parse_metric(val: &str) -> Result<u32, String> {
     match val.parse::<u32>() {
         Ok(m) if m >= 1 => Ok(m),
         _ => Err(format!(
             "invalid metric '{val}' (expected a positive integer >= 1)"
-        )),
-    }
-}
-
-fn parse_color(val: &str) -> Result<ColorMode, String> {
-    match val {
-        "auto" => Ok(ColorMode::Auto),
-        "always" => Ok(ColorMode::Always),
-        "never" => Ok(ColorMode::Never),
-        _ => Err(format!(
-            "invalid color mode '{val}' (expected 'auto', 'always', or 'never')"
         )),
     }
 }
