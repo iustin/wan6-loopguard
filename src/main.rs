@@ -15,7 +15,9 @@ use std::process::ExitCode;
 
 use crate::cli::{parse_args, usage, Action, Config, DiagnoseConfig, FlushConfig};
 use crate::diagnose::{render_report, should_use_color};
-use crate::filter::{compute_reconcile_plan, is_relevant_route_event, LinkInfo, ReconcilePlan};
+use crate::filter::{
+    compute_reconcile_plan, is_relevant_route_event, match_guard_route, LinkInfo, ReconcilePlan,
+};
 use crate::netlink::{MonitorError, MonitorEvent, NetlinkClient};
 use crate::rt_protos::ProtoTable;
 
@@ -364,6 +366,31 @@ impl<'a> DaemonState<'a> {
     }
 }
 
+/// Determine whether a multicast monitor event should trigger a reconciliation.
+fn event_requires_reconcile(
+    event: &MonitorEvent,
+    target_iface: &str,
+    current_ifindex: Option<u32>,
+    our_proto: u8,
+    cmd_port_id: u32,
+) -> bool {
+    match event {
+        MonitorEvent::NewLink(link) | MonitorEvent::DelLink(link) => {
+            link.name == target_iface || current_ifindex == Some(link.index)
+        }
+        MonitorEvent::NewRoute(route) => {
+            current_ifindex.is_some_and(|idx| is_relevant_route_event(route, idx))
+        }
+        MonitorEvent::DelRoute { route, pid } => {
+            if current_ifindex.is_some_and(|idx| is_relevant_route_event(route, idx)) {
+                return true;
+            }
+            // Self-heal if an external actor deletes one of our guard routes.
+            *pid != cmd_port_id && match_guard_route(route).is_some_and(|g| g.proto == our_proto)
+        }
+    }
+}
+
 fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
     let logger = Logger::new();
 
@@ -426,6 +453,8 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
         },
     ];
 
+    let cmd_port_id = client.port_id();
+
     loop {
         pollfds[0].revents = 0;
         pollfds[1].revents = 0;
@@ -471,21 +500,15 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
                     let mut needs_reconcile = false;
                     let current_ifindex = state.tracked_link.as_ref().map(|l| l.index);
 
-                    for event in events {
-                        match event {
-                            MonitorEvent::NewLink(link) | MonitorEvent::DelLink(link) => {
-                                if link.name == cfg.interface || current_ifindex == Some(link.index)
-                                {
-                                    needs_reconcile = true;
-                                }
-                            }
-                            MonitorEvent::NewRoute(route) | MonitorEvent::DelRoute(route) => {
-                                if let Some(idx) = current_ifindex {
-                                    if is_relevant_route_event(&route, idx) {
-                                        needs_reconcile = true;
-                                    }
-                                }
-                            }
+                    for event in &events {
+                        if event_requires_reconcile(
+                            event,
+                            &cfg.interface,
+                            current_ifindex,
+                            cfg.proto,
+                            cmd_port_id,
+                        ) {
+                            needs_reconcile = true;
                         }
                     }
 
@@ -544,5 +567,42 @@ mod tests {
             classify_monitor_revents(libc::POLLNVAL),
             MonitorPollAction::Closed
         );
+    }
+
+    #[test]
+    fn external_guard_deletion_triggers_self_healing_reconcile() {
+        use netlink_packet_route::route::{
+            RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteType,
+        };
+        use netlink_packet_route::AddressFamily;
+
+        let mut guard = RouteMessage::default();
+        guard.header.address_family = AddressFamily::Inet6;
+        guard.header.table = RouteHeader::RT_TABLE_MAIN;
+        guard.header.kind = RouteType::BlackHole;
+        guard.header.protocol = RouteProtocol::Other(201);
+        guard.header.destination_prefix_length = 64;
+        guard.attributes.push(RouteAttribute::Destination(
+            RouteAddress::Inet6("2001:db8:4:9c00::".parse().unwrap()),
+        ));
+
+        let external = MonitorEvent::DelRoute {
+            route: guard.clone(),
+            pid: 9999,
+        };
+        assert!(event_requires_reconcile(
+            &external,
+            "ppp0",
+            Some(10),
+            201,
+            1234
+        ));
+
+        // Self-originated deletions should not trigger a redundant reconcile.
+        let own = MonitorEvent::DelRoute {
+            route: guard,
+            pid: 1234,
+        };
+        assert!(!event_requires_reconcile(&own, "ppp0", Some(10), 201, 1234));
     }
 }

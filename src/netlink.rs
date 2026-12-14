@@ -37,7 +37,12 @@ pub enum MonitorEvent {
     NewLink(LinkInfo),
     DelLink(LinkInfo),
     NewRoute(RouteMessage),
-    DelRoute(RouteMessage),
+    DelRoute {
+        route: RouteMessage,
+        /// Originating Netlink port ID (`nlmsg_pid`), allowing the daemon to
+        /// distinguish its own deletions from external ones.
+        pid: u32,
+    },
 }
 
 /// Errors returned while draining the Netlink monitor socket.
@@ -120,16 +125,26 @@ impl AsRawFd for MonitorSocket {
 /// Synchronous RTNETLINK command client (unsubscribed from multicast groups).
 pub struct NetlinkClient {
     sock: Socket,
+    port_id: u32,
     seq: u32,
 }
 
 impl NetlinkClient {
-    /// Open a command-only Netlink client (used by `--diagnose`).
+    /// Open a command-only Netlink client (used by `--diagnose` and `--flush`).
     pub fn open_command_only() -> io::Result<Self> {
         let mut sock = Socket::new(NETLINK_ROUTE)?;
-        sock.bind_auto()?;
+        let addr = sock.bind_auto()?;
         let _ = sock.set_ext_ack(true);
-        Ok(Self { sock, seq: 0 })
+        Ok(Self {
+            sock,
+            port_id: addr.port_number(),
+            seq: 0,
+        })
+    }
+
+    /// Return the Netlink port ID assigned to the command socket.
+    pub fn port_id(&self) -> u32 {
+        self.port_id
     }
 
     /// Open the monitor socket FIRST (subscribing to multicast groups before
@@ -561,7 +576,10 @@ fn parse_monitor_datagram(data: &[u8], out: &mut Vec<MonitorEvent>) -> bool {
                     out.push(MonitorEvent::NewRoute(route));
                 }
                 RouteNetlinkMessage::DelRoute(route) => {
-                    out.push(MonitorEvent::DelRoute(route));
+                    out.push(MonitorEvent::DelRoute {
+                        route,
+                        pid: msg.header.port_number,
+                    });
                 }
                 _ => {}
             }
@@ -639,7 +657,7 @@ mod tests {
         assert!(parse_monitor_datagram(&combined, &mut events));
         assert_eq!(events.len(), 2);
         assert!(matches!(events[0], MonitorEvent::NewRoute(_)));
-        assert!(matches!(events[1], MonitorEvent::DelRoute(_)));
+        assert!(matches!(events[1], MonitorEvent::DelRoute { .. }));
     }
 
     #[test]
