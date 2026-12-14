@@ -52,9 +52,16 @@ pub struct DiagnoseConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlushConfig {
+    pub proto: u8,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Run(Config),
     Diagnose(DiagnoseConfig),
+    Flush(FlushConfig),
     Help,
     Version,
 }
@@ -76,6 +83,7 @@ Options:
   -n, --dry-run             Log intended route actions without modifying routes
   -f, --force               Allow interfaces lacking IFF_NOARP and IFF_POINTOPOINT
       --diagnose            Inspect interfaces, prefixes, gateways, and guard status
+      --flush               Remove /64 blackhole/unreachable guard routes for --proto and exit
       --color <mode>        Color for --diagnose: auto, always, never (default: auto)
   -h, --help                Print this help message and exit
   -V, --version             Print version and exit"
@@ -94,6 +102,7 @@ where
     let mut dry_run = false;
     let mut force = false;
     let mut diagnose = false;
+    let mut flush = false;
     let mut color = ColorMode::Auto;
 
     let mut iter = args.into_iter();
@@ -105,6 +114,7 @@ where
             "-n" | "--dry-run" => dry_run = true,
             "-f" | "--force" => force = true,
             "--diagnose" => diagnose = true,
+            "--flush" => flush = true,
             "-i" | "--interface" => {
                 let val = next_value(&mut iter, arg)?;
                 validate_interface(&val)?;
@@ -182,6 +192,10 @@ where
         }
     }
 
+    if diagnose && flush {
+        return Err("--diagnose and --flush cannot be used together".to_string());
+    }
+
     if diagnose {
         return Ok(Action::Diagnose(DiagnoseConfig {
             interface,
@@ -189,6 +203,10 @@ where
             proto,
             color,
         }));
+    }
+
+    if flush {
+        return Ok(Action::Flush(FlushConfig { proto, dry_run }));
     }
 
     Ok(Action::Run(Config {
@@ -348,6 +366,20 @@ mod tests {
                 color: ColorMode::Auto,
             })
         );
+    }
+
+    #[test]
+    fn parses_flush_mode_and_rejects_diagnose_plus_flush() {
+        let protos = test_protos();
+        let action = parse_args(["--flush", "-p", "wan6-loopguard", "-n"], &protos).unwrap();
+        assert_eq!(
+            action,
+            Action::Flush(FlushConfig {
+                proto: 201,
+                dry_run: true,
+            })
+        );
+        assert!(parse_args(["--diagnose", "--flush"], &protos).is_err());
     }
 
     #[test]

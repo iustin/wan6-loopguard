@@ -13,7 +13,7 @@ use std::mem;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::process::ExitCode;
 
-use crate::cli::{parse_args, usage, Action, Config, DiagnoseConfig};
+use crate::cli::{parse_args, usage, Action, Config, DiagnoseConfig, FlushConfig};
 use crate::diagnose::{render_report, should_use_color};
 use crate::filter::{compute_reconcile_plan, is_relevant_route_event, LinkInfo, ReconcilePlan};
 use crate::netlink::{MonitorError, MonitorEvent, NetlinkClient};
@@ -154,6 +154,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Action::Diagnose(cfg) => run_diagnose(&cfg, &protos),
+        Action::Flush(cfg) => run_flush(&cfg, &protos),
         Action::Run(cfg) => run_daemon(&cfg, &protos),
     }
 }
@@ -186,6 +187,28 @@ fn run_diagnose(cfg: &DiagnoseConfig, protos: &ProtoTable) -> ExitCode {
     let report = render_report(&links, &routes, protos, cfg, should_use_color(cfg.color));
     print!("{report}");
     ExitCode::SUCCESS
+}
+
+fn run_flush(cfg: &FlushConfig, protos: &ProtoTable) -> ExitCode {
+    let logger = Logger::new();
+    let mut client = match NetlinkClient::open_command_only() {
+        Ok(c) => c,
+        Err(err) => {
+            logger.log(&format!("error: failed to open RTNETLINK socket: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let proto_label = protos.format_proto(cfg.proto);
+    match client.flush_proto_routes(cfg.proto, &proto_label, cfg.dry_run, |line| {
+        logger.log(line);
+    }) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => {
+            logger.log(&format!("error: flush failed: {err}"));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,9 +437,12 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
                 _ => "signal",
             };
             logger.log(&format!("received {sig_name}; cleaning up routes"));
-            if let Err(err) = client.flush_proto_routes(cfg.proto, cfg.dry_run, |line| {
-                logger.log(line);
-            }) {
+            let proto_label = protos.format_proto(cfg.proto);
+            if let Err(err) =
+                client.flush_proto_routes(cfg.proto, &proto_label, cfg.dry_run, |line| {
+                    logger.log(line);
+                })
+            {
                 logger.log(&format!("warning: route cleanup failed: {err}"));
             }
             return ExitCode::SUCCESS;
@@ -471,7 +497,10 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
         }
     }
 
-    let _ = client.flush_proto_routes(cfg.proto, cfg.dry_run, |line| logger.log(line));
+    let proto_label = protos.format_proto(cfg.proto);
+    let _ = client.flush_proto_routes(cfg.proto, &proto_label, cfg.dry_run, |line| {
+        logger.log(line)
+    });
     ExitCode::FAILURE
 }
 

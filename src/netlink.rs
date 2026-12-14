@@ -235,10 +235,12 @@ impl NetlinkClient {
         }
     }
 
-    /// Delete all IPv6 `/64` guard routes tagged with `proto`.
+    /// Delete all IPv6 `/64` guard routes tagged with `proto` (best-effort:
+    /// attempts every matching route even if an individual deletion fails).
     pub fn flush_proto_routes<F>(
         &mut self,
         proto: u8,
+        proto_label: &str,
         dry_run: bool,
         mut log_fn: F,
     ) -> io::Result<usize>
@@ -247,6 +249,7 @@ impl NetlinkClient {
     {
         let routes = self.dump_ipv6_routes()?;
         let mut count = 0usize;
+        let mut first_err: Option<io::Error> = None;
         for guard in routes
             .iter()
             .filter_map(match_guard_route)
@@ -258,17 +261,33 @@ impl NetlinkClient {
                 .unwrap_or_default();
             if dry_run {
                 log_fn(&format!(
-                    "[dry-run] delete {} {}/64 proto {}{metric_str}",
-                    guard.kind, guard.prefix, guard.proto
+                    "[dry-run] delete {} {}/64 proto {proto_label}{metric_str}",
+                    guard.kind, guard.prefix
                 ));
+                count += 1;
             } else {
-                self.delete_guard_route(guard.prefix, guard.kind, guard.proto, guard.metric)?;
-                log_fn(&format!(
-                    "deleted {} {}/64 proto {}{metric_str}",
-                    guard.kind, guard.prefix, guard.proto
-                ));
+                match self.delete_guard_route(guard.prefix, guard.kind, guard.proto, guard.metric) {
+                    Ok(()) => {
+                        log_fn(&format!(
+                            "deleted {} {}/64 proto {proto_label}{metric_str}",
+                            guard.kind, guard.prefix
+                        ));
+                        count += 1;
+                    }
+                    Err(err) => {
+                        log_fn(&format!(
+                            "warning: failed to delete {} {}/64 proto {proto_label}{metric_str}: {err}",
+                            guard.kind, guard.prefix
+                        ));
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
             }
-            count += 1;
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(count)
     }

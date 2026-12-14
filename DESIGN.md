@@ -205,6 +205,9 @@ Modifying Linux routing tables requires only `CAP_NET_ADMIN`—not full
   network sockets)
 
 In addition to `wan6-loopguard`'s own `signalfd` cleanup on `SIGTERM`,
-`ExecStopPost=-/usr/bin/env ip -6 route flush proto ${PROTO}` acts as a
-fallback if the daemon is ever terminated with `SIGKILL` (for example by
-the OOM killer).
+`ExecStopPost=-/usr/local/sbin/wan6-loopguard --flush -p ${PROTO}` acts
+as a fallback if the daemon is ever terminated with `SIGKILL` (for
+example by the OOM killer). Running `--flush` through `wan6-loopguard`
+itself (paired with `RestartPreventExitStatus=2`) guarantees that
+reserved-protocol validation is still enforced and only `/64`
+`blackhole`/`unreachable` routes in `RT_TABLE_MAIN` are ever removed.

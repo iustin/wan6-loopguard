@@ -9,9 +9,10 @@ Environment=TYPE=blackhole
 Environment=METRIC=100
 Environment=PROTO=201
 ExecStart=/usr/local/sbin/wan6-loopguard -i %i -t ${TYPE} -m ${METRIC} -p ${PROTO}
-ExecStopPost=-/usr/bin/env ip -6 route flush proto ${PROTO}
+ExecStopPost=-/usr/local/sbin/wan6-loopguard --flush -p ${PROTO}
 Restart=always
 RestartSec=2
+RestartPreventExitStatus=2
 DynamicUser=yes
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN
