@@ -8,9 +8,9 @@ mod netlink;
 mod rt_protos;
 
 use std::env;
-use std::io;
-use std::mem;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::io::{self, Write};
+use std::mem::{self, MaybeUninit};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::ExitCode;
 
 use crate::cli::{parse_args, usage, Action, Config, DiagnoseConfig, FlushConfig};
@@ -31,11 +31,12 @@ impl Logger {
     }
 
     fn log(&self, msg: &str) {
+        let mut stderr = io::stderr().lock();
         if self.timestamps {
             let ts = format_local_timestamp();
-            eprintln!("{ts} {msg}");
+            let _ = writeln!(stderr, "{ts} {msg}");
         } else {
-            eprintln!("{msg}");
+            let _ = writeln!(stderr, "{msg}");
         }
     }
 }
@@ -59,29 +60,33 @@ fn format_local_timestamp() -> String {
     }
 }
 
-/// RAII wrapper around a Linux `signalfd` for clean, race-free `SIGINT` and
-/// `SIGTERM` handling inside `poll()`.
+/// RAII wrapper around a Linux `signalfd` for clean, race-free `SIGINT`,
+/// `SIGTERM`, and `SIGHUP` handling inside `poll()`.
 struct SignalFd {
-    fd: RawFd,
+    fd: OwnedFd,
 }
 
 impl SignalFd {
     fn new() -> io::Result<Self> {
         unsafe {
-            let mut mask: libc::sigset_t = mem::zeroed();
-            libc::sigemptyset(&mut mask);
-            libc::sigaddset(&mut mask, libc::SIGINT);
-            libc::sigaddset(&mut mask, libc::SIGTERM);
+            let mut mask = MaybeUninit::<libc::sigset_t>::uninit();
+            libc::sigemptyset(mask.as_mut_ptr());
+            libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT);
+            libc::sigaddset(mask.as_mut_ptr(), libc::SIGTERM);
+            libc::sigaddset(mask.as_mut_ptr(), libc::SIGHUP);
+            let mask = mask.assume_init();
 
             if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
                 return Err(io::Error::last_os_error());
             }
 
-            let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
-            if fd < 0 {
+            let raw = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+            if raw < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { fd })
+            Ok(Self {
+                fd: OwnedFd::from_raw_fd(raw),
+            })
         }
     }
 
@@ -94,7 +99,7 @@ impl SignalFd {
         loop {
             let n = unsafe {
                 libc::read(
-                    self.fd,
+                    self.fd.as_raw_fd(),
                     &mut info as *mut libc::signalfd_siginfo as *mut libc::c_void,
                     size,
                 )
@@ -122,15 +127,7 @@ impl SignalFd {
 
 impl AsRawFd for SignalFd {
     fn as_raw_fd(&self) -> RawFd {
-        self.fd
-    }
-}
-
-impl Drop for SignalFd {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
-        }
+        self.fd.as_raw_fd()
     }
 }
 
@@ -448,18 +445,20 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
             let sig_name = match sig {
                 Some(libc::SIGINT) => "SIGINT",
                 Some(libc::SIGTERM) => "SIGTERM",
+                Some(libc::SIGHUP) => "SIGHUP",
                 _ => "signal",
             };
             logger.log(&format!("received {sig_name}; cleaning up routes"));
             let proto_label = protos.format_proto(cfg.proto);
-            if let Err(err) =
-                client.flush_proto_routes(cfg.proto, &proto_label, cfg.dry_run, |line| {
-                    logger.log(line);
-                })
-            {
-                logger.log(&format!("warning: route cleanup failed: {err}"));
-            }
-            return ExitCode::SUCCESS;
+            return match client.flush_proto_routes(cfg.proto, &proto_label, cfg.dry_run, |line| {
+                logger.log(line);
+            }) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(err) => {
+                    logger.log(&format!("warning: route cleanup failed: {err}"));
+                    ExitCode::FAILURE
+                }
+            };
         }
 
         match classify_monitor_revents(pollfds[0].revents) {
