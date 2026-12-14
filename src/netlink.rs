@@ -19,7 +19,10 @@ use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr};
 use crate::cli::GuardRouteType;
 use crate::filter::{match_guard_route, LinkInfo};
 
-/// Size of the temporary receive buffer for Netlink datagrams.
+/// Netlink header length in bytes (`sizeof(struct nlmsghdr)`).
+const NLMSG_HDRLEN: usize = 16;
+
+/// Size of the initial receive buffer for Netlink datagrams.
 const RECV_BUF_SIZE: usize = 64 * 1024;
 
 /// Preferred kernel socket receive buffer for the multicast monitor socket.
@@ -87,8 +90,8 @@ impl MonitorSocket {
                         overflowed = true;
                         continue;
                     }
-                    if !overflowed {
-                        parse_monitor_datagram(&buf[..n], &mut events);
+                    if !overflowed && !parse_monitor_datagram(&buf[..n], &mut events) {
+                        overflowed = true;
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -148,14 +151,15 @@ impl NetlinkClient {
 
     /// Dump all network interfaces on the system via `RTM_GETLINK`.
     pub fn dump_links(&mut self) -> io::Result<Vec<LinkInfo>> {
-        for attempt in 0..MAX_DUMP_RETRIES {
+        for _ in 0..MAX_DUMP_RETRIES {
             let mut msg = LinkMessage::default();
             msg.header.interface_family = AddressFamily::Unspec;
-            let (packets, interrupted) = self.send_dump(RouteNetlinkMessage::GetLink(msg))?;
-            if interrupted && attempt + 1 < MAX_DUMP_RETRIES {
+            let outcome = self.send_dump(RouteNetlinkMessage::GetLink(msg), false)?;
+            if outcome.interrupted {
                 continue;
             }
-            let links = packets
+            let links = outcome
+                .messages
                 .into_iter()
                 .filter_map(|p| match p {
                     RouteNetlinkMessage::NewLink(link) => LinkInfo::from_link_message(&link),
@@ -164,19 +168,23 @@ impl NetlinkClient {
                 .collect();
             return Ok(links);
         }
-        unreachable!()
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "RTM_GETLINK dump interrupted (NLM_F_DUMP_INTR) after retries",
+        ))
     }
 
     /// Dump all IPv6 routes via `RTM_GETROUTE`.
     pub fn dump_ipv6_routes(&mut self) -> io::Result<Vec<RouteMessage>> {
-        for attempt in 0..MAX_DUMP_RETRIES {
+        for _ in 0..MAX_DUMP_RETRIES {
             let mut msg = RouteMessage::default();
             msg.header.address_family = AddressFamily::Inet6;
-            let (packets, interrupted) = self.send_dump(RouteNetlinkMessage::GetRoute(msg))?;
-            if interrupted && attempt + 1 < MAX_DUMP_RETRIES {
+            let outcome = self.send_dump(RouteNetlinkMessage::GetRoute(msg), true)?;
+            if outcome.interrupted {
                 continue;
             }
-            let routes = packets
+            let routes = outcome
+                .messages
                 .into_iter()
                 .filter_map(|p| match p {
                     RouteNetlinkMessage::NewRoute(route) => Some(route),
@@ -185,7 +193,10 @@ impl NetlinkClient {
                 .collect();
             return Ok(routes);
         }
-        unreachable!()
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "RTM_GETROUTE dump interrupted (NLM_F_DUMP_INTR) after retries",
+        ))
     }
 
     /// Install or idempotently replace a `/64` guard route (`blackhole` or
@@ -288,33 +299,29 @@ impl NetlinkClient {
         let mut buf = vec![0u8; RECV_BUF_SIZE];
 
         loop {
-            let n = recv_retrying(&self.sock, &mut buf)?;
+            let n = recv_full_datagram(&self.sock, &mut buf)?;
             let mut offset = 0usize;
-            while offset < n {
-                let bytes = &buf[offset..n];
-                let msg =
-                    NetlinkMessage::<RouteNetlinkMessage>::deserialize(bytes).map_err(|err| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("netlink decode: {err}"))
-                    })?;
-                let len = nlmsg_align(msg.header.length as usize);
-                if len == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "netlink message with zero length",
-                    ));
-                }
-                offset = offset.saturating_add(len);
-
-                if msg.header.sequence_number != expected_seq {
+            while let Some((frame, next_offset)) = next_nlmsg_frame(&buf[..n], offset) {
+                offset = next_offset;
+                if nlmsg_seq(frame) != expected_seq {
                     continue;
                 }
+                let msg =
+                    NetlinkMessage::<RouteNetlinkMessage>::deserialize(frame).map_err(|err| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("netlink decode: {err}"))
+                    })?;
 
                 match msg.payload {
                     NetlinkPayload::Error(err_msg) => match err_msg.code {
                         None => return Ok(()),
                         Some(code) => return Err(io::Error::from_raw_os_error(-code.get())),
                     },
-                    NetlinkPayload::Done(_) => return Ok(()),
+                    NetlinkPayload::Done(done_msg) => {
+                        if done_msg.code < 0 {
+                            return Err(io::Error::from_raw_os_error(-done_msg.code));
+                        }
+                        return Ok(());
+                    }
                     _ => {}
                 }
             }
@@ -324,49 +331,89 @@ impl NetlinkClient {
     fn send_dump(
         &mut self,
         payload: RouteNetlinkMessage,
-    ) -> io::Result<(Vec<RouteNetlinkMessage>, bool)> {
+        strict_decode: bool,
+    ) -> io::Result<DumpOutcome> {
         let expected_seq = self.send_packet(payload, NLM_F_REQUEST | NLM_F_DUMP)?;
-        let mut results = Vec::new();
-        let mut interrupted = false;
+        let mut state = DumpState::default();
         let mut buf = vec![0u8; RECV_BUF_SIZE];
 
         loop {
-            let n = recv_retrying(&self.sock, &mut buf)?;
-            let mut offset = 0usize;
-            while offset < n {
-                let bytes = &buf[offset..n];
-                let msg =
-                    NetlinkMessage::<RouteNetlinkMessage>::deserialize(bytes).map_err(|err| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("netlink decode: {err}"))
-                    })?;
-                let len = nlmsg_align(msg.header.length as usize);
-                if len == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "netlink message with zero length",
-                    ));
+            let n = recv_full_datagram(&self.sock, &mut buf)?;
+            if let Some(done_result) = parse_dump_datagram(&buf[..n], expected_seq, &mut state) {
+                done_result?;
+                if strict_decode {
+                    if let Some(err) = state.first_decode_err {
+                        return Err(err);
+                    }
                 }
-                offset = offset.saturating_add(len);
+                return Ok(DumpOutcome {
+                    messages: state.messages,
+                    interrupted: state.interrupted,
+                });
+            }
+        }
+    }
+}
 
-                if msg.header.sequence_number != expected_seq {
-                    continue;
-                }
+#[derive(Default)]
+struct DumpState {
+    messages: Vec<RouteNetlinkMessage>,
+    interrupted: bool,
+    first_decode_err: Option<io::Error>,
+}
+
+struct DumpOutcome {
+    messages: Vec<RouteNetlinkMessage>,
+    interrupted: bool,
+}
+
+/// Process a single received datagram for an in-flight Netlink dump.
+///
+/// Always continues scanning until `NLMSG_DONE` or `NLMSG_ERROR` so the kernel
+/// dump (`cb_running`) is never abandoned mid-stream on an individual
+/// undecodable message.
+fn parse_dump_datagram(
+    data: &[u8],
+    expected_seq: u32,
+    state: &mut DumpState,
+) -> Option<io::Result<()>> {
+    let mut offset = 0usize;
+    while let Some((frame, next_offset)) = next_nlmsg_frame(data, offset) {
+        offset = next_offset;
+        if nlmsg_seq(frame) != expected_seq {
+            continue;
+        }
+        match NetlinkMessage::<RouteNetlinkMessage>::deserialize(frame) {
+            Ok(msg) => {
                 if (msg.header.flags & NLM_F_DUMP_INTR) != 0 {
-                    interrupted = true;
+                    state.interrupted = true;
                 }
-
                 match msg.payload {
-                    NetlinkPayload::InnerMessage(inner) => results.push(inner),
-                    NetlinkPayload::Done(_) => return Ok((results, interrupted)),
+                    NetlinkPayload::InnerMessage(inner) => state.messages.push(inner),
+                    NetlinkPayload::Done(done_msg) => {
+                        if done_msg.code < 0 {
+                            return Some(Err(io::Error::from_raw_os_error(-done_msg.code)));
+                        }
+                        return Some(Ok(()));
+                    }
                     NetlinkPayload::Error(err_msg) => match err_msg.code {
-                        None => return Ok((results, interrupted)),
-                        Some(code) => return Err(io::Error::from_raw_os_error(-code.get())),
+                        None => return Some(Ok(())),
+                        Some(code) => return Some(Err(io::Error::from_raw_os_error(-code.get()))),
                     },
                     _ => {}
                 }
             }
+            Err(err) => {
+                if state.first_decode_err.is_none() {
+                    state.first_decode_err = Some(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("netlink decode: {err}"),
+                    ));
+                }
+            }
         }
     }
+    None
 }
 
 fn build_guard_route_message(
@@ -393,45 +440,83 @@ fn build_guard_route_message(
     msg
 }
 
-fn recv_retrying(sock: &Socket, buf: &mut [u8]) -> io::Result<usize> {
+/// Receive one complete Netlink datagram on a blocking command socket,
+/// peeking with `MSG_PEEK | MSG_TRUNC` first so `buf` is grown automatically
+/// if the kernel sends a datagram larger than `RECV_BUF_SIZE`.
+fn recv_full_datagram(sock: &Socket, buf: &mut Vec<u8>) -> io::Result<usize> {
+    let needed = loop {
+        let mut probe = [0u8; 0];
+        let mut slice = &mut probe[..];
+        match sock.recv_from(&mut slice, libc::MSG_PEEK | libc::MSG_TRUNC) {
+            Ok((n, _)) => break n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    if needed > buf.len() {
+        buf.resize(needed, 0);
+    }
+
     loop {
         let mut slice = &mut buf[..];
-        match sock.recv_from(&mut slice, 0) {
-            Ok((n, _addr)) => return Ok(n),
+        match sock.recv_from(&mut slice, libc::MSG_TRUNC) {
+            Ok((n, _)) => {
+                if n > buf.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("truncated netlink datagram ({n} > {})", buf.len()),
+                    ));
+                }
+                return Ok(n);
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
     }
 }
 
-fn nlmsg_align(len: usize) -> usize {
-    (len + 3) & !3
+fn nlmsg_align_checked(len: usize) -> Option<usize> {
+    len.checked_add(3).map(|v| v & !3)
 }
 
-fn parse_monitor_datagram(data: &[u8], out: &mut Vec<MonitorEvent>) {
+fn nlmsg_seq(frame: &[u8]) -> u32 {
+    u32::from_ne_bytes([frame[8], frame[9], frame[10], frame[11]])
+}
+
+/// Extract the next bounded Netlink message frame (`NLMSG_OK`) starting at
+/// `offset`, returning `(frame_slice, next_aligned_offset)`.
+fn next_nlmsg_frame(data: &[u8], offset: usize) -> Option<(&[u8], usize)> {
+    let slice = data.get(offset..)?;
+    if slice.len() < NLMSG_HDRLEN {
+        return None;
+    }
+    let raw_len = u32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+    if raw_len < NLMSG_HDRLEN || raw_len > slice.len() {
+        return None;
+    }
+    let aligned = nlmsg_align_checked(raw_len)?;
+    let next_offset = offset.saturating_add(aligned);
+    Some((&slice[..raw_len], next_offset))
+}
+
+/// Parse all Netlink messages in a monitor datagram. Returns `false` if any
+/// frame could not be framed or decoded cleanly (signaling the caller to
+/// resync from kernel ground truth).
+fn parse_monitor_datagram(data: &[u8], out: &mut Vec<MonitorEvent>) -> bool {
     let mut offset = 0usize;
+    let mut all_ok = true;
+
     while offset < data.len() {
-        let slice = &data[offset..];
-        if slice.len() < 16 {
-            break;
-        }
-        let Ok(msg) = NetlinkMessage::<RouteNetlinkMessage>::deserialize(slice) else {
-            // Step forward using the raw nlmsg_len header if deserialization
-            // failed on an unsupported/unknown message type.
-            let raw_len = u32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
-            let aligned = nlmsg_align(raw_len);
-            if aligned == 0 {
-                break;
-            }
-            offset = offset.saturating_add(aligned);
+        let Some((frame, next_offset)) = next_nlmsg_frame(data, offset) else {
+            return false;
+        };
+        offset = next_offset;
+
+        let Ok(msg) = NetlinkMessage::<RouteNetlinkMessage>::deserialize(frame) else {
+            all_ok = false;
             continue;
         };
-
-        let len = nlmsg_align(msg.header.length as usize);
-        if len == 0 {
-            break;
-        }
-        offset = offset.saturating_add(len);
 
         if let NetlinkPayload::InnerMessage(inner) = msg.payload {
             match inner {
@@ -455,6 +540,8 @@ fn parse_monitor_datagram(data: &[u8], out: &mut Vec<MonitorEvent>) {
             }
         }
     }
+
+    all_ok
 }
 
 #[cfg(test)]
@@ -515,16 +602,78 @@ mod tests {
             );
         pkt2.finalize();
 
-        let len1 = nlmsg_align(pkt1.header.length as usize);
-        let len2 = nlmsg_align(pkt2.header.length as usize);
+        let len1 = nlmsg_align_checked(pkt1.header.length as usize).unwrap();
+        let len2 = nlmsg_align_checked(pkt2.header.length as usize).unwrap();
         let mut combined = vec![0u8; len1 + len2];
         pkt1.serialize(&mut combined[..len1]);
         pkt2.serialize(&mut combined[len1..len1 + len2]);
 
         let mut events = Vec::new();
-        parse_monitor_datagram(&combined, &mut events);
+        assert!(parse_monitor_datagram(&combined, &mut events));
         assert_eq!(events.len(), 2);
         assert!(matches!(events[0], MonitorEvent::NewRoute(_)));
         assert!(matches!(events[1], MonitorEvent::DelRoute(_)));
+    }
+
+    #[test]
+    fn dump_parser_propagates_negative_done_code_and_drains_past_decode_error() {
+        use netlink_packet_core::DoneMessage;
+
+        // 1. Negative DoneMessage.code must return an OS error.
+        let mut done_err = DoneMessage::default();
+        done_err.code = -libc::ENOMEM;
+        let mut hdr = NetlinkHeader::default();
+        hdr.sequence_number = 7;
+        let mut pkt =
+            NetlinkMessage::<RouteNetlinkMessage>::new(hdr, NetlinkPayload::Done(done_err));
+        pkt.finalize();
+        let mut buf = vec![0u8; pkt.header.length as usize];
+        pkt.serialize(&mut buf);
+
+        let mut state = DumpState::default();
+        let res = parse_dump_datagram(&buf, 7, &mut state).expect("should finish on DONE");
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ENOMEM));
+
+        // 2. An undecodable message followed by NLMSG_DONE must still reach
+        //    NLMSG_DONE (draining kernel cb_running) while recording decode err.
+        let mut bad_frame = vec![0u8; 20];
+        bad_frame[0..4].copy_from_slice(&20u32.to_ne_bytes()); // nlmsg_len
+        bad_frame[4..6].copy_from_slice(&999u16.to_ne_bytes()); // unknown nlmsg_type
+        bad_frame[8..12].copy_from_slice(&9u32.to_ne_bytes()); // seq = 9
+
+        let mut done_ok_hdr = NetlinkHeader::default();
+        done_ok_hdr.sequence_number = 9;
+        done_ok_hdr.flags = NLM_F_DUMP_INTR;
+        let mut done_pkt = NetlinkMessage::<RouteNetlinkMessage>::new(
+            done_ok_hdr,
+            NetlinkPayload::Done(DoneMessage::default()),
+        );
+        done_pkt.finalize();
+        let mut done_buf = vec![0u8; done_pkt.header.length as usize];
+        done_pkt.serialize(&mut done_buf);
+
+        let mut combined = bad_frame;
+        combined.extend_from_slice(&done_buf);
+
+        let mut state = DumpState::default();
+        let res = parse_dump_datagram(&combined, 9, &mut state).expect("should reach DONE");
+        assert!(res.is_ok());
+        assert!(state.interrupted);
+        assert!(state.first_decode_err.is_some());
+    }
+
+    #[test]
+    fn monitor_parser_rejects_malformed_nlmsg_lengths() {
+        let mut events = Vec::new();
+        // Zero length
+        assert!(!parse_monitor_datagram(&[0u8; 16], &mut events));
+        // Length smaller than header (12 < 16)
+        let mut short = [0u8; 16];
+        short[0..4].copy_from_slice(&12u32.to_ne_bytes());
+        assert!(!parse_monitor_datagram(&short, &mut events));
+        // Length exceeding datagram size
+        let mut huge = [0u8; 16];
+        huge[0..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert!(!parse_monitor_datagram(&huge, &mut events));
     }
 }
