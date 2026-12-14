@@ -147,7 +147,7 @@ ping -6 -c 3 2606:4700:4700::1111
 | `-f, --force` | off | Allow running on interfaces lacking `IFF_NOARP` and `IFF_POINTOPOINT`. |
 | `--diagnose` | off | Print read-only diagnostic status for links and `/64` prefixes and exit. |
 | `--flush` | off | Remove `/64` `blackhole`/`unreachable` guard routes in `main` tagged with `--proto` and exit (used by `systemd` `ExecStopPost`). |
-| `--color <mode>` | `auto` | Color mode for `--diagnose`: `auto` (TTY + `NO_COLOR`), `always`, or `never`. |
+| `--color <mode>` | `auto` | Color mode for `--diagnose`: `auto` (TTY; honors `NO_COLOR` and `CLICOLOR_FORCE`), `always`, or `never`. |
 | `-h, --help` | — | Print usage and exit. |
 | `-V, --version` | — | Print version and exit. |
 
