@@ -57,15 +57,15 @@ impl Palette {
     }
 
     fn green(&self, text: &str) -> String {
-        self.wrap("1;32", text)
+        self.wrap("32", text)
     }
 
     fn yellow(&self, text: &str) -> String {
-        self.wrap("1;33", text)
+        self.wrap("33", text)
     }
 
     fn red(&self, text: &str) -> String {
-        self.wrap("1;31", text)
+        self.wrap("31", text)
     }
 }
 
@@ -541,8 +541,8 @@ mod tests {
         assert!(plain.contains("METRIC TOO HIGH"));
 
         let colored = render_report(&links, &[], &routes, &protos, &cfg, true);
-        assert!(colored.contains("\x1b[1;32mPROTECTED\x1b[0m"));
-        assert!(colored.contains("\x1b[1;31mUNPROTECTED"));
+        assert!(colored.contains("\x1b[32mPROTECTED\x1b[0m"));
+        assert!(colored.contains("\x1b[31mUNPROTECTED"));
     }
 
     #[test]
