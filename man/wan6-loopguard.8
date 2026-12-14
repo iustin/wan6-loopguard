@@ -165,6 +165,14 @@ flags.
 Do not use on shared broadcast Ethernet segments where other hosts occupy the
 .IR /64 .
 .TP
+.BR \-v ", " \-\-verbose
+Log state transitions for the watched interface (appeared, disappeared,
+recreated with a new interface index, or flag changes) as well as no-op
+reconciliations.
+Useful alongside
+.B \-\-dry\-run
+or when troubleshooting PPPoE reconnects.
+.TP
 .B \-\-diagnose
 Inspect network interfaces, link flags, active kernel/RA global
 .I /64

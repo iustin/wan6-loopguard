@@ -78,6 +78,7 @@ pub struct Config {
     pub proto: u8,
     pub dry_run: bool,
     pub force: bool,
+    pub verbose: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +151,13 @@ struct RawOptions {
         help = "allow interfaces lacking IFF_NOARP and IFF_POINTOPOINT"
     )]
     force: bool,
+
+    #[options(
+        short = "v",
+        long = "verbose",
+        help = "log watched-interface transitions and no-op reconciliations"
+    )]
+    verbose: bool,
 
     #[options(
         no_short,
@@ -228,9 +236,10 @@ where
     }
 
     if opts.diagnose {
-        if opts.route_type.is_some() || opts.dry_run || opts.force {
+        if opts.route_type.is_some() || opts.dry_run || opts.force || opts.verbose {
             return Err(
-                "--type, --dry-run, and --force cannot be used with --diagnose".to_string(),
+                "--type, --dry-run, --force, and --verbose cannot be used with --diagnose"
+                    .to_string(),
             );
         }
         return Ok(Action::Diagnose(DiagnoseConfig {
@@ -246,10 +255,11 @@ where
             || opts.route_type.is_some()
             || metric.is_some()
             || opts.force
+            || opts.verbose
             || opts.color.is_some()
         {
             return Err(
-                "--flush only accepts --proto and --dry-run (not --interface, --type, --metric, --force, or --color)"
+                "--flush only accepts --proto and --dry-run (not --interface, --type, --metric, --force, --verbose, or --color)"
                     .to_string(),
             );
         }
@@ -272,6 +282,7 @@ where
         proto,
         dry_run: opts.dry_run,
         force: opts.force,
+        verbose: opts.verbose,
     }))
 }
 
@@ -324,6 +335,7 @@ mod tests {
                 proto: 201,
                 dry_run: false,
                 force: false,
+                verbose: false,
             })
         );
     }
@@ -338,7 +350,7 @@ mod tests {
                 "-m",
                 "50",
                 "-pwan6-loopguard",
-                "-nf",
+                "-nfv",
             ],
             &protos,
         )
@@ -352,6 +364,7 @@ mod tests {
                 proto: 201,
                 dry_run: true,
                 force: true,
+                verbose: true,
             })
         );
     }
@@ -416,7 +429,9 @@ mod tests {
             vec!["--color", "rainbow"],
             vec!["--color=never"],
             vec!["--diagnose", "--dry-run"],
+            vec!["--diagnose", "--verbose"],
             vec!["--flush", "-i", "ppp0"],
+            vec!["--flush", "-v"],
             vec!["--dry-run=true"],
             vec!["--", "extra"],
             vec!["--unknown"],

@@ -324,12 +324,50 @@ struct DaemonState<'a> {
     last_dry_run_plan: Option<ReconcilePlan>,
 }
 
+fn describe_link_transition(prev: Option<&LinkInfo>, next: Option<&LinkInfo>) -> Option<String> {
+    match (prev, next) {
+        (None, Some(curr)) => Some(format!(
+            "interface '{}' appeared (ifindex {}, [{}])",
+            curr.name,
+            curr.index,
+            curr.format_flags()
+        )),
+        (Some(old), None) => Some(format!(
+            "interface '{}' disappeared (was ifindex {})",
+            old.name, old.index
+        )),
+        (Some(old), Some(curr)) if old.index != curr.index => Some(format!(
+            "interface '{}' recreated (ifindex {} -> {}, [{}])",
+            curr.name,
+            old.index,
+            curr.index,
+            curr.format_flags()
+        )),
+        (Some(old), Some(curr)) if old.flags != curr.flags => Some(format!(
+            "interface '{}' flags changed ([{}] -> [{}])",
+            curr.name,
+            old.format_flags(),
+            curr.format_flags()
+        )),
+        _ => None,
+    }
+}
+
 impl<'a> DaemonState<'a> {
     fn reconcile<B: RouteBackend>(&mut self, client: &mut B) -> io::Result<()> {
         let links = client.dump_links()?;
-        self.tracked_link = links
+        let next_link = links
             .into_iter()
             .find(|link| link.name == self.cfg.interface);
+
+        if self.cfg.verbose {
+            if let Some(msg) =
+                describe_link_transition(self.tracked_link.as_ref(), next_link.as_ref())
+            {
+                self.logger.log(&msg);
+            }
+        }
+        self.tracked_link = next_link;
 
         let effective_ifindex = match &self.tracked_link {
             Some(link) if link.is_susceptible() || self.cfg.force => {
@@ -366,6 +404,9 @@ impl<'a> DaemonState<'a> {
 
         // Avoid repeating identical [dry-run] output on periodic RA refreshes.
         if self.cfg.dry_run && self.last_dry_run_plan.as_ref() == Some(&plan) {
+            if self.cfg.verbose {
+                self.logger.log("reconcile: no changes");
+            }
             return Ok(());
         }
 
@@ -472,6 +513,10 @@ impl<'a> DaemonState<'a> {
                     }
                 }
             }
+        }
+
+        if self.cfg.verbose && plan.to_install.is_empty() && plan.to_delete.is_empty() {
+            self.logger.log("reconcile: no route changes");
         }
 
         if self.cfg.dry_run {
@@ -872,6 +917,7 @@ mod tests {
             proto: 201,
             dry_run: false,
             force: false,
+            verbose: false,
         };
         let protos = ProtoTable::default();
         let logger = Logger { timestamps: false };
@@ -897,5 +943,39 @@ mod tests {
         );
         assert_eq!(backend.deleted.len(), 1);
         assert_eq!(backend.deleted[0].0, p_stale);
+    }
+
+    #[test]
+    fn describes_watched_interface_transitions_for_verbose_mode() {
+        let ppp_up = LinkInfo {
+            index: 10,
+            name: "ppp0".to_string(),
+            flags: LinkFlags::Up | LinkFlags::Pointopoint | LinkFlags::Noarp,
+        };
+        let ppp_down = LinkInfo {
+            index: 10,
+            name: "ppp0".to_string(),
+            flags: LinkFlags::Pointopoint | LinkFlags::Noarp,
+        };
+        let ppp_new_idx = LinkInfo {
+            index: 11,
+            name: "ppp0".to_string(),
+            flags: LinkFlags::Up | LinkFlags::Pointopoint | LinkFlags::Noarp,
+        };
+
+        assert!(describe_link_transition(None, None).is_none());
+        assert!(describe_link_transition(Some(&ppp_up), Some(&ppp_up)).is_none());
+        assert!(describe_link_transition(None, Some(&ppp_up))
+            .unwrap()
+            .contains("appeared (ifindex 10"));
+        assert!(describe_link_transition(Some(&ppp_up), None)
+            .unwrap()
+            .contains("disappeared (was ifindex 10)"));
+        assert!(describe_link_transition(Some(&ppp_up), Some(&ppp_new_idx))
+            .unwrap()
+            .contains("recreated (ifindex 10 -> 11"));
+        assert!(describe_link_transition(Some(&ppp_up), Some(&ppp_down))
+            .unwrap()
+            .contains("flags changed"));
     }
 }
