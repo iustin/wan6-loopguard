@@ -23,6 +23,10 @@ use crate::filter::{match_guard_route, LinkInfo};
 /// Netlink header length in bytes (`sizeof(struct nlmsghdr)`).
 const NLMSG_HDRLEN: usize = 16;
 
+/// RTNETLINK message types for link notifications (`uapi/linux/rtnetlink.h`).
+const RTM_NEWLINK: u16 = 16;
+const RTM_DELLINK: u16 = 17;
+
 /// Size of the initial receive buffer for Netlink datagrams.
 const RECV_BUF_SIZE: usize = 64 * 1024;
 
@@ -193,22 +197,18 @@ impl NetlinkClient {
     }
 
     /// Dump all network interfaces on the system via `RTM_GETLINK`.
+    ///
+    /// Uses minimal `LinkInfo::from_raw_link_payload` parsing so newer Linux
+    /// kernel `IFLA_*` / `IFLA_AF_SPEC` attributes cannot cause interfaces to
+    /// be dropped during deserialization.
     pub fn dump_links(&mut self) -> io::Result<Vec<LinkInfo>> {
         for _ in 0..MAX_DUMP_RETRIES {
             let mut msg = LinkMessage::default();
             msg.header.interface_family = AddressFamily::Unspec;
-            let outcome = self.send_dump(RouteNetlinkMessage::GetLink(msg), false)?;
-            if outcome.interrupted {
+            let (links, interrupted) = self.send_link_dump(msg)?;
+            if interrupted {
                 continue;
             }
-            let links = outcome
-                .messages
-                .into_iter()
-                .filter_map(|p| match p {
-                    RouteNetlinkMessage::NewLink(link) => LinkInfo::from_link_message(&link),
-                    _ => None,
-                })
-                .collect();
             return Ok(links);
         }
         Err(io::Error::new(
@@ -423,6 +423,53 @@ impl NetlinkClient {
         }
     }
 
+    fn send_link_dump(&mut self, msg: LinkMessage) -> io::Result<(Vec<LinkInfo>, bool)> {
+        let expected_seq = self.send_packet(
+            RouteNetlinkMessage::GetLink(msg),
+            NLM_F_REQUEST | NLM_F_DUMP,
+        )?;
+        let mut links = Vec::new();
+        let mut interrupted = false;
+        let mut buf = vec![0u8; RECV_BUF_SIZE];
+
+        loop {
+            let n = recv_full_datagram(&self.sock, &mut buf)?;
+            let mut offset = 0usize;
+            while let Some((frame, next_offset)) = next_nlmsg_frame(&buf[..n], offset) {
+                offset = next_offset;
+                if nlmsg_seq(frame) != expected_seq {
+                    continue;
+                }
+                let msg_type = nlmsg_type(frame);
+                let flags = nlmsg_flags(frame);
+                if (flags & NLM_F_DUMP_INTR) != 0 {
+                    interrupted = true;
+                }
+                if msg_type == RTM_NEWLINK {
+                    if let Some(info) = LinkInfo::from_raw_link_payload(&frame[NLMSG_HDRLEN..]) {
+                        links.push(info);
+                    }
+                    continue;
+                }
+                if let Ok(parsed) = NetlinkMessage::<RouteNetlinkMessage>::deserialize(frame) {
+                    match parsed.payload {
+                        NetlinkPayload::Done(done_msg) => {
+                            if done_msg.code < 0 {
+                                return Err(io::Error::from_raw_os_error(-done_msg.code));
+                            }
+                            return Ok((links, interrupted));
+                        }
+                        NetlinkPayload::Error(err_msg) => match err_msg.code {
+                            None => return Ok((links, interrupted)),
+                            Some(code) => return Err(io::Error::from_raw_os_error(-code.get())),
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     fn send_dump(
         &mut self,
         payload: RouteNetlinkMessage,
@@ -613,6 +660,14 @@ fn nlmsg_align_checked(len: usize) -> Option<usize> {
     len.checked_add(3).map(|v| v & !3)
 }
 
+fn nlmsg_type(frame: &[u8]) -> u16 {
+    u16::from_ne_bytes([frame[4], frame[5]])
+}
+
+fn nlmsg_flags(frame: &[u8]) -> u16 {
+    u16::from_ne_bytes([frame[6], frame[7]])
+}
+
 fn nlmsg_seq(frame: &[u8]) -> u32 {
     u32::from_ne_bytes([frame[8], frame[9], frame[10], frame[11]])
 }
@@ -654,27 +709,33 @@ fn parse_monitor_datagram(
         };
         offset = next_offset;
 
+        let msg_type = nlmsg_type(frame);
+        if msg_type == RTM_NEWLINK || msg_type == RTM_DELLINK {
+            match LinkInfo::from_raw_link_payload(&frame[NLMSG_HDRLEN..]) {
+                Some(info) if msg_type == RTM_NEWLINK => out.push(MonitorEvent::NewLink(info)),
+                Some(info) => out.push(MonitorEvent::DelLink(info)),
+                None => {
+                    first_err.get_or_insert_with(|| {
+                        (
+                            Some(msg_type),
+                            "failed to extract minimal link header/IFLA_IFNAME".to_string(),
+                        )
+                    });
+                }
+            }
+            continue;
+        }
+
         let msg = match NetlinkMessage::<RouteNetlinkMessage>::deserialize(frame) {
             Ok(msg) => msg,
             Err(err) => {
-                let msg_type = u16::from_ne_bytes([frame[4], frame[5]]);
-                first_err.get_or_insert_with(|| (Some(msg_type), err.to_string()));
+                first_err.get_or_insert_with(|| (Some(msg_type), format!("{err:?}")));
                 continue;
             }
         };
 
         if let NetlinkPayload::InnerMessage(inner) = msg.payload {
             match inner {
-                RouteNetlinkMessage::NewLink(link) => {
-                    if let Some(info) = LinkInfo::from_link_message(&link) {
-                        out.push(MonitorEvent::NewLink(info));
-                    }
-                }
-                RouteNetlinkMessage::DelLink(link) => {
-                    if let Some(info) = LinkInfo::from_link_message(&link) {
-                        out.push(MonitorEvent::DelLink(info));
-                    }
-                }
                 RouteNetlinkMessage::NewAddress(addr) => {
                     out.push(MonitorEvent::NewAddress(addr));
                 }
@@ -839,5 +900,36 @@ mod tests {
         unknown[4..6].copy_from_slice(&999u16.to_ne_bytes());
         let (msg_type, _detail) = parse_monitor_datagram(&unknown, &mut events).unwrap_err();
         assert_eq!(msg_type, Some(999));
+    }
+
+    #[test]
+    fn monitor_parser_decodes_rtm_dellink_with_unknown_ifla_attrs() {
+        // Build an RTM_DELLINK (17) netlink message with a bogus IFLA_AF_SPEC(26)
+        // attribute followed by IFLA_IFNAME("ppp0\0").
+        let mut payload = vec![0u8; 16];
+        payload[4..8].copy_from_slice(&10u32.to_ne_bytes()); // ifi_index
+        payload.extend_from_slice(&6u16.to_ne_bytes()); // nla_len
+        payload.extend_from_slice(&26u16.to_ne_bytes()); // IFLA_AF_SPEC
+        payload.extend_from_slice(&[0xff, 0xff, 0x00, 0x00]);
+        payload.extend_from_slice(&9u16.to_ne_bytes()); // nla_len
+        payload.extend_from_slice(&3u16.to_ne_bytes()); // IFLA_IFNAME
+        payload.extend_from_slice(b"ppp0\0\0\0\0");
+
+        let total_len = (NLMSG_HDRLEN + payload.len()) as u32;
+        let mut frame = vec![0u8; NLMSG_HDRLEN];
+        frame[0..4].copy_from_slice(&total_len.to_ne_bytes());
+        frame[4..6].copy_from_slice(&RTM_DELLINK.to_ne_bytes());
+        frame.extend_from_slice(&payload);
+
+        let mut events = Vec::new();
+        assert!(parse_monitor_datagram(&frame, &mut events).is_ok());
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            MonitorEvent::DelLink(info) => {
+                assert_eq!(info.index, 10);
+                assert_eq!(info.name, "ppp0");
+            }
+            other => panic!("expected DelLink, got {other:?}"),
+        }
     }
 }

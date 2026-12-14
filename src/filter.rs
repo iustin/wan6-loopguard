@@ -5,11 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 
 use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage, AddressScope};
-use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
+use netlink_packet_route::link::{LinkFlags, LinkMessageBuffer};
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteType,
 };
 use netlink_packet_route::AddressFamily;
+
+/// Netlink `IFLA_IFNAME` attribute kind (`uapi/linux/if_link.h`).
+const IFLA_IFNAME: u16 = 3;
 
 use crate::cli::GuardRouteType;
 
@@ -22,16 +25,31 @@ pub struct LinkInfo {
 }
 
 impl LinkInfo {
-    /// Extract basic link info from a `LinkMessage`.
-    pub fn from_link_message(msg: &LinkMessage) -> Option<Self> {
-        let name = msg.attributes.iter().find_map(|attr| match attr {
-            LinkAttribute::IfName(n) => Some(n.clone()),
-            _ => None,
-        })?;
+    /// Extract only the fields `wan6-loopguard` needs (`ifi_index`,
+    /// `ifi_flags`, and `IFLA_IFNAME`) from a raw `RTM_NEWLINK`/`RTM_DELLINK`
+    /// payload.
+    ///
+    /// Skipping full `LinkMessage` attribute deserialization keeps link
+    /// tracking immune to newer Linux kernel `IFLA_*` / `IFLA_AF_SPEC`
+    /// extensions that older `netlink-packet-route` versions fail to decode.
+    pub fn from_raw_link_payload(payload: &[u8]) -> Option<Self> {
+        let buf = LinkMessageBuffer::new_checked(payload).ok()?;
+        let index = buf.link_index();
+        let flags = LinkFlags::from_bits_retain(buf.flags());
+        let mut name = None;
+        for nla in buf.attributes() {
+            let nla = nla.ok()?;
+            if nla.kind() == IFLA_IFNAME {
+                let raw = nla.value();
+                let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
+                name = std::str::from_utf8(trimmed).ok().map(ToOwned::to_owned);
+                break;
+            }
+        }
         Some(Self {
-            index: msg.header.index,
-            name,
-            flags: msg.header.flags,
+            index,
+            name: name?,
+            flags,
         })
     }
 
@@ -1038,6 +1056,31 @@ mod tests {
         assert!(lo.is_loopback());
         assert!(lo.is_up());
         assert!(lo.format_flags().contains("LOOPBACK"));
+    }
+
+    #[test]
+    fn parses_minimal_link_payload_ignoring_unparseable_ifla_attrs() {
+        // 16-byte ifinfomsg header + IFLA_IFNAME("ppp0\0") + bogus IFLA_AF_SPEC(26)
+        let mut payload = vec![0u8; 16];
+        payload[4..8].copy_from_slice(&10u32.to_ne_bytes()); // ifi_index = 10
+        let flags = (LinkFlags::Up | LinkFlags::Pointopoint | LinkFlags::Noarp).bits();
+        payload[8..12].copy_from_slice(&flags.to_ne_bytes());
+
+        // Bogus IFLA_AF_SPEC (kind = 26, len = 6, 2-byte truncated value + 2 pad bytes)
+        // placed BEFORE IFLA_IFNAME to prove minimal parsing skips unknown/malformed attrs.
+        payload.extend_from_slice(&6u16.to_ne_bytes());
+        payload.extend_from_slice(&26u16.to_ne_bytes());
+        payload.extend_from_slice(&[0xff, 0xff, 0x00, 0x00]);
+
+        // IFLA_IFNAME (kind = 3, value = b"ppp0\0", len = 4 + 5 = 9, padded to 12)
+        payload.extend_from_slice(&9u16.to_ne_bytes());
+        payload.extend_from_slice(&3u16.to_ne_bytes());
+        payload.extend_from_slice(b"ppp0\0\0\0\0");
+
+        let info = LinkInfo::from_raw_link_payload(&payload).unwrap();
+        assert_eq!(info.index, 10);
+        assert_eq!(info.name, "ppp0");
+        assert!(info.is_susceptible());
     }
 
     #[test]
