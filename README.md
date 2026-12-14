@@ -74,7 +74,7 @@ Interfaces:
   ppp0  [UP, LOWER_UP, POINTOPOINT, NOARP, MULTICAST]  susceptible (NOARP / POINTOPOINT)
     prefix   2001:db8:4:9c00::/64  (proto kernel, metric 256)
     gateway  fe80::1  OK (link-local)
-    guard    blackhole  PROTECTED (proto wan6-loopguard (201), metric 100 < 256)
+    guard    blackhole  PROTECTED (proto wan6-loopguard (201), metric 95 < 256)
 
   eth0  [UP, LOWER_UP, BROADCAST, MULTICAST]  ethernet/broadcast (NDP active, not susceptible)
 ```
@@ -141,7 +141,7 @@ ping -6 -c 3 2606:4700:4700::1111
 |---|---|---|
 | `-i, --interface <iface>` | `ppp0` | Point-to-point / `NOARP` WAN interface to watch. |
 | `-t, --type <type>` | `blackhole` | `blackhole` (silent drop) or `unreachable` (ICMPv6 error per RFC 6164). |
-| `-m, --metric <num>` | `100` | Route metric (`>= 1`); must be lower than the kernel RA `/64` metric (typically `256`). |
+| `-m, --metric <num>` | `95` | Route metric (`>= 1`); must be lower than the kernel RA `/64` metric (typically `256`, or `100` under NetworkManager). |
 | `-p, --proto <id\|name>` | `201` | Dedicated `iproute2` protocol ID or name. Reserved kernel and routing-daemon protocols (`kernel`, `static`, `ra`, `dhcp`, `bird`, `bgp`, etc.) are rejected. |
 | `-n, --dry-run` | off | Log intended route operations without modifying the routing table. |
 | `-f, --force` | off | Allow running on interfaces lacking `IFF_NOARP` and `IFF_POINTOPOINT`. |

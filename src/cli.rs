@@ -6,7 +6,12 @@ use std::fmt;
 use crate::rt_protos::{ProtoTable, DEFAULT_PROTO};
 
 pub const DEFAULT_INTERFACE: &str = "ppp0";
-pub const DEFAULT_METRIC: u32 = 100;
+/// Default guard route metric.
+///
+/// Must be lower than the WAN `/64` prefix route metric (256 for Linux kernel
+/// SLAAC, 100 for NetworkManager defaults), so 95 wins over both without
+/// colliding with either.
+pub const DEFAULT_METRIC: u32 = 95;
 
 /// Linux IFNAMSIZ (16 bytes including trailing NUL).
 const MAX_IFACE_LEN: usize = 15;
@@ -306,7 +311,7 @@ mod tests {
             Action::Run(Config {
                 interface: "ppp0".to_string(),
                 route_type: GuardRouteType::Blackhole,
-                metric: 100,
+                metric: 95,
                 proto: 201,
                 dry_run: false,
                 force: false,
@@ -350,7 +355,7 @@ mod tests {
             action,
             Action::Diagnose(DiagnoseConfig {
                 interface: None,
-                metric: 100,
+                metric: 95,
                 proto: 200,
                 color: ColorMode::Never,
             })
@@ -361,7 +366,7 @@ mod tests {
             filtered,
             Action::Diagnose(DiagnoseConfig {
                 interface: Some("ppp0".to_string()),
-                metric: 100,
+                metric: 95,
                 proto: 201,
                 color: ColorMode::Auto,
             })

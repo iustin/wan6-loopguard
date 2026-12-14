@@ -6,7 +6,7 @@ After=network.target
 [Service]
 Type=simple
 Environment=TYPE=blackhole
-Environment=METRIC=100
+Environment=METRIC=95
 Environment=PROTO=201
 ExecStart=/usr/local/sbin/wan6-loopguard -i %i -t ${TYPE} -m ${METRIC} -p ${PROTO}
 ExecStopPost=-/usr/local/sbin/wan6-loopguard --flush -p ${PROTO}

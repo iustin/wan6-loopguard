@@ -27,14 +27,14 @@ via kernel SLAAC/RA:
 `wan6-loopguard` installs a companion route in **`main`**:
 
 ```text
-blackhole 2001:db8:4:9c00::/64 dev lo proto wan6-loopguard metric 100
+blackhole 2001:db8:4:9c00::/64 dev lo proto wan6-loopguard metric 95
 ```
 
 Because `local` is always consulted first:
 - Traffic destined for the router's own `/128` hits `local` and is
   delivered locally as usual.
 - Traffic destined for any *other* address inside `2001:db8:4:9c00::/64`
-  misses `local`, enters `main`, and matches the `metric 100`
+  misses `local`, enters `main`, and matches the `metric 95`
   `blackhole`/`unreachable` route before the `metric 256` `dev ppp0` route
   —breaking the RFC 6164 Section 5.1 ping-pong loop before the packet can
   enter `FORWARD` with `IN=ppp0 OUT=ppp0`.
@@ -162,7 +162,9 @@ Rather than keeping fragile in-memory shadow state of installed prefixes,
   3. **Metric & slot-collision guard:** If a matched kernel/RA `/64` route
      has `metric <= METRIC` or any non-owned route already occupies
      `(prefix/64, METRIC)` in `main`, `wan6-loopguard` logs a warning and
-     skips installing rather than clobbering the existing route.
+     skips installing rather than clobbering the existing route. Defaulting
+     to metric `95` stays below both kernel SLAAC (`256`) and
+     NetworkManager (`100`).
 
 ---
 
