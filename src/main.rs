@@ -7,19 +7,28 @@ mod filter;
 mod netlink;
 mod rt_protos;
 
+use std::collections::BTreeSet;
 use std::env;
 use std::io::{self, Write};
 use std::mem::{self, MaybeUninit};
+use std::net::Ipv6Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-use crate::cli::{parse_args, usage, Action, Config, DiagnoseConfig, FlushConfig};
+use netlink_packet_route::route::RouteMessage;
+
+use crate::cli::{parse_args, usage, Action, Config, DiagnoseConfig, FlushConfig, GuardRouteType};
 use crate::diagnose::{render_report, should_use_color};
 use crate::filter::{
     compute_reconcile_plan, is_relevant_route_event, match_guard_route, LinkInfo, ReconcilePlan,
 };
 use crate::netlink::{MonitorError, MonitorEvent, NetlinkClient};
 use crate::rt_protos::ProtoTable;
+
+/// Initial and maximum retry backoff after a failed reconciliation pass.
+const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
 struct Logger {
     timestamps: bool,
@@ -230,17 +239,71 @@ fn classify_monitor_revents(revents: libc::c_short) -> MonitorPollAction {
     }
 }
 
+/// Minimal RTNETLINK operations needed by `DaemonState::reconcile`, abstracted
+/// so reconciliation and retry behavior can be unit-tested without a kernel.
+trait RouteBackend {
+    fn dump_links(&mut self) -> io::Result<Vec<LinkInfo>>;
+    fn dump_ipv6_routes(&mut self) -> io::Result<Vec<RouteMessage>>;
+    fn install_guard_route(
+        &mut self,
+        prefix: Ipv6Addr,
+        kind: GuardRouteType,
+        proto: u8,
+        metric: u32,
+        replace_existing: bool,
+    ) -> io::Result<()>;
+    fn delete_guard_route(
+        &mut self,
+        prefix: Ipv6Addr,
+        kind: GuardRouteType,
+        proto: u8,
+        metric: Option<u32>,
+    ) -> io::Result<()>;
+}
+
+impl RouteBackend for NetlinkClient {
+    fn dump_links(&mut self) -> io::Result<Vec<LinkInfo>> {
+        NetlinkClient::dump_links(self)
+    }
+
+    fn dump_ipv6_routes(&mut self) -> io::Result<Vec<RouteMessage>> {
+        NetlinkClient::dump_ipv6_routes(self)
+    }
+
+    fn install_guard_route(
+        &mut self,
+        prefix: Ipv6Addr,
+        kind: GuardRouteType,
+        proto: u8,
+        metric: u32,
+        replace_existing: bool,
+    ) -> io::Result<()> {
+        NetlinkClient::install_guard_route(self, prefix, kind, proto, metric, replace_existing)
+    }
+
+    fn delete_guard_route(
+        &mut self,
+        prefix: Ipv6Addr,
+        kind: GuardRouteType,
+        proto: u8,
+        metric: Option<u32>,
+    ) -> io::Result<()> {
+        NetlinkClient::delete_guard_route(self, prefix, kind, proto, metric)
+    }
+}
+
 struct DaemonState<'a> {
     cfg: &'a Config,
     protos: &'a ProtoTable,
     logger: &'a Logger,
     tracked_link: Option<LinkInfo>,
     warned_not_susceptible: bool,
+    active_warnings: BTreeSet<String>,
     last_dry_run_plan: Option<ReconcilePlan>,
 }
 
 impl<'a> DaemonState<'a> {
-    fn reconcile(&mut self, client: &mut NetlinkClient) -> io::Result<()> {
+    fn reconcile<B: RouteBackend>(&mut self, client: &mut B) -> io::Result<()> {
         let links = client.dump_links()?;
         self.tracked_link = links
             .into_iter()
@@ -282,37 +345,45 @@ impl<'a> DaemonState<'a> {
             return Ok(());
         }
 
+        // Deduplicate ongoing conflict/metric warnings across periodic RA refreshes.
+        let mut current_warnings = BTreeSet::new();
         for (prefix, conflicts) in &plan.skipped_gateway_conflicts {
             let gw_list = conflicts
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
-            self.logger.log(&format!(
+            current_warnings.insert(format!(
                 "ERROR: refusing to guard {prefix}/64 on {}: active gateway {gw_list} lies inside this /64",
                 self.cfg.interface
             ));
         }
-
         for (prefix, ra_metric) in &plan.metric_warnings {
-            self.logger.log(&format!(
+            current_warnings.insert(format!(
                 "WARNING: skipping {prefix}/64 on {}: kernel/RA metric {ra_metric} <= guard metric {}",
                 self.cfg.interface, self.cfg.metric
             ));
         }
-
         for (prefix, foreign_proto) in &plan.skipped_slot_conflicts {
             let foreign_desc = self.protos.format_proto(*foreign_proto);
-            self.logger.log(&format!(
+            current_warnings.insert(format!(
                 "WARNING: skipping {prefix}/64 on {}: non-owned route (proto {foreign_desc}) already occupies metric {}",
                 self.cfg.interface, self.cfg.metric
             ));
         }
+        for msg in &current_warnings {
+            if !self.active_warnings.contains(msg) {
+                self.logger.log(msg);
+            }
+        }
+        self.active_warnings = current_warnings;
 
         let proto_desc = self.protos.format_proto(self.cfg.proto);
+        let mut first_err: Option<io::Error> = None;
 
         // Install/replace desired routes first, then prune stale ones so
-        // metric or type changes remain hitless.
+        // metric or type changes remain hitless. Continue across individual
+        // failures so one bad route does not block the rest of the plan.
         for op in &plan.to_install {
             let verb = if op.replace_existing {
                 "replace"
@@ -325,17 +396,27 @@ impl<'a> DaemonState<'a> {
                     self.cfg.route_type, op.prefix, self.cfg.metric
                 ));
             } else {
-                client.install_guard_route(
+                match client.install_guard_route(
                     op.prefix,
                     self.cfg.route_type,
                     self.cfg.proto,
                     self.cfg.metric,
                     op.replace_existing,
-                )?;
-                self.logger.log(&format!(
-                    "installed {} {}/64 proto {proto_desc} metric {}",
-                    self.cfg.route_type, op.prefix, self.cfg.metric
-                ));
+                ) {
+                    Ok(()) => self.logger.log(&format!(
+                        "installed {} {}/64 proto {proto_desc} metric {}",
+                        self.cfg.route_type, op.prefix, self.cfg.metric
+                    )),
+                    Err(err) => {
+                        self.logger.log(&format!(
+                            "warning: failed to install {} {}/64 proto {proto_desc} metric {}: {err}",
+                            self.cfg.route_type, op.prefix, self.cfg.metric
+                        ));
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
             }
         }
 
@@ -350,16 +431,31 @@ impl<'a> DaemonState<'a> {
                     guard.kind, guard.prefix
                 ));
             } else {
-                client.delete_guard_route(guard.prefix, guard.kind, guard.proto, guard.metric)?;
-                self.logger.log(&format!(
-                    "removed {} {}/64 proto {proto_desc}{metric_desc}",
-                    guard.kind, guard.prefix
-                ));
+                match client.delete_guard_route(guard.prefix, guard.kind, guard.proto, guard.metric)
+                {
+                    Ok(()) => self.logger.log(&format!(
+                        "removed {} {}/64 proto {proto_desc}{metric_desc}",
+                        guard.kind, guard.prefix
+                    )),
+                    Err(err) => {
+                        self.logger.log(&format!(
+                            "warning: failed to remove {} {}/64 proto {proto_desc}{metric_desc}: {err}",
+                            guard.kind, guard.prefix
+                        ));
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
             }
         }
 
         if self.cfg.dry_run {
             self.last_dry_run_plan = Some(plan);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
         }
 
         Ok(())
@@ -425,6 +521,7 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
         logger: &logger,
         tracked_link: None,
         warned_not_susceptible: false,
+        active_warnings: BTreeSet::new(),
         last_dry_run_plan: None,
     };
 
@@ -454,12 +551,28 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
     ];
 
     let cmd_port_id = client.port_id();
+    let mut retry_at: Option<Instant> = None;
+    let mut retry_backoff = INITIAL_RETRY_BACKOFF;
 
     loop {
         pollfds[0].revents = 0;
         pollfds[1].revents = 0;
 
-        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+        let timeout_ms: libc::c_int = match retry_at {
+            None => -1,
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                remaining.as_millis().min(libc::c_int::MAX as u128) as libc::c_int
+            }
+        };
+
+        let ready = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                timeout_ms,
+            )
+        };
         if ready < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -490,6 +603,9 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
             };
         }
 
+        let mut needs_reconcile =
+            ready == 0 && retry_at.is_some_and(|deadline| Instant::now() >= deadline);
+
         match classify_monitor_revents(pollfds[0].revents) {
             MonitorPollAction::Closed => {
                 logger.log("error: RTNETLINK monitor socket closed unexpectedly");
@@ -497,9 +613,7 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
             }
             MonitorPollAction::Drain => match monitor.drain_events() {
                 Ok(events) => {
-                    let mut needs_reconcile = false;
                     let current_ifindex = state.tracked_link.as_ref().map(|l| l.index);
-
                     for event in &events {
                         if event_requires_reconcile(
                             event,
@@ -511,18 +625,10 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
                             needs_reconcile = true;
                         }
                     }
-
-                    if needs_reconcile {
-                        if let Err(err) = state.reconcile(&mut client) {
-                            logger.log(&format!("warning: reconciliation failed: {err}"));
-                        }
-                    }
                 }
                 Err(MonitorError::Overflow) => {
                     logger.log("warning: RTNETLINK receive buffer overflow (ENOBUFS); resyncing");
-                    if let Err(err) = state.reconcile(&mut client) {
-                        logger.log(&format!("warning: resync failed: {err}"));
-                    }
+                    needs_reconcile = true;
                 }
                 Err(MonitorError::Io(err)) => {
                     logger.log(&format!("error: RTNETLINK monitor read failed: {err}"));
@@ -530,6 +636,23 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
                 }
             },
             MonitorPollAction::Idle => {}
+        }
+
+        if needs_reconcile {
+            match state.reconcile(&mut client) {
+                Ok(()) => {
+                    retry_at = None;
+                    retry_backoff = INITIAL_RETRY_BACKOFF;
+                }
+                Err(err) => {
+                    logger.log(&format!(
+                        "warning: reconciliation failed ({err}); retrying in {}s",
+                        retry_backoff.as_secs()
+                    ));
+                    retry_at = Some(Instant::now() + retry_backoff);
+                    retry_backoff = (retry_backoff * 2).min(MAX_RETRY_BACKOFF);
+                }
+            }
         }
     }
 
@@ -543,6 +666,56 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netlink_packet_route::link::LinkFlags;
+    use netlink_packet_route::route::{
+        RouteAddress, RouteAttribute, RouteHeader, RouteProtocol, RouteType,
+    };
+    use netlink_packet_route::AddressFamily;
+
+    struct MockBackend {
+        links: Vec<LinkInfo>,
+        routes: Vec<RouteMessage>,
+        fail_install_for: Option<Ipv6Addr>,
+        installed: Vec<(Ipv6Addr, GuardRouteType, u8, u32, bool)>,
+        deleted: Vec<(Ipv6Addr, GuardRouteType, u8, Option<u32>)>,
+    }
+
+    impl RouteBackend for MockBackend {
+        fn dump_links(&mut self) -> io::Result<Vec<LinkInfo>> {
+            Ok(self.links.clone())
+        }
+
+        fn dump_ipv6_routes(&mut self) -> io::Result<Vec<RouteMessage>> {
+            Ok(self.routes.clone())
+        }
+
+        fn install_guard_route(
+            &mut self,
+            prefix: Ipv6Addr,
+            kind: GuardRouteType,
+            proto: u8,
+            metric: u32,
+            replace_existing: bool,
+        ) -> io::Result<()> {
+            if self.fail_install_for == Some(prefix) {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            self.installed
+                .push((prefix, kind, proto, metric, replace_existing));
+            Ok(())
+        }
+
+        fn delete_guard_route(
+            &mut self,
+            prefix: Ipv6Addr,
+            kind: GuardRouteType,
+            proto: u8,
+            metric: Option<u32>,
+        ) -> io::Result<()> {
+            self.deleted.push((prefix, kind, proto, metric));
+            Ok(())
+        }
+    }
 
     #[test]
     fn monitor_revents_drains_on_pollerr_so_enobufs_resyncs() {
@@ -571,20 +744,17 @@ mod tests {
 
     #[test]
     fn external_guard_deletion_triggers_self_healing_reconcile() {
-        use netlink_packet_route::route::{
-            RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteType,
-        };
-        use netlink_packet_route::AddressFamily;
-
         let mut guard = RouteMessage::default();
         guard.header.address_family = AddressFamily::Inet6;
         guard.header.table = RouteHeader::RT_TABLE_MAIN;
         guard.header.kind = RouteType::BlackHole;
         guard.header.protocol = RouteProtocol::Other(201);
         guard.header.destination_prefix_length = 64;
-        guard.attributes.push(RouteAttribute::Destination(
-            RouteAddress::Inet6("2001:db8:4:9c00::".parse().unwrap()),
-        ));
+        guard
+            .attributes
+            .push(RouteAttribute::Destination(RouteAddress::Inet6(
+                "2001:db8:4:9c00::".parse().unwrap(),
+            )));
 
         let external = MonitorEvent::DelRoute {
             route: guard.clone(),
@@ -604,5 +774,81 @@ mod tests {
             pid: 1234,
         };
         assert!(!event_requires_reconcile(&own, "ppp0", Some(10), 201, 1234));
+    }
+
+    #[test]
+    fn reconcile_continues_remaining_actions_after_single_route_error() {
+        let p1: Ipv6Addr = "2001:db8:1::".parse().unwrap();
+        let p2: Ipv6Addr = "2001:db8:2::".parse().unwrap();
+        let p_stale: Ipv6Addr = "2001:db8:99::".parse().unwrap();
+
+        let mk = |addr: Ipv6Addr, kind: RouteType, proto: RouteProtocol, oif: u32, metric: u32| {
+            let mut m = RouteMessage::default();
+            m.header.address_family = AddressFamily::Inet6;
+            m.header.table = RouteHeader::RT_TABLE_MAIN;
+            m.header.kind = kind;
+            m.header.protocol = proto;
+            m.header.destination_prefix_length = 64;
+            m.attributes
+                .push(RouteAttribute::Destination(RouteAddress::Inet6(addr)));
+            m.attributes.push(RouteAttribute::Oif(oif));
+            m.attributes.push(RouteAttribute::Priority(metric));
+            m
+        };
+
+        let mut backend = MockBackend {
+            links: vec![LinkInfo {
+                index: 10,
+                name: "ppp0".to_string(),
+                flags: LinkFlags::Up | LinkFlags::Pointopoint | LinkFlags::Noarp,
+            }],
+            routes: vec![
+                mk(p1, RouteType::Unicast, RouteProtocol::Kernel, 10, 256),
+                mk(p2, RouteType::Unicast, RouteProtocol::Kernel, 10, 256),
+                mk(
+                    p_stale,
+                    RouteType::BlackHole,
+                    RouteProtocol::Other(201),
+                    1,
+                    95,
+                ),
+            ],
+            fail_install_for: Some(p1),
+            installed: Vec::new(),
+            deleted: Vec::new(),
+        };
+
+        let cfg = Config {
+            interface: "ppp0".to_string(),
+            route_type: GuardRouteType::Blackhole,
+            metric: 95,
+            proto: 201,
+            dry_run: false,
+            force: false,
+        };
+        let protos = ProtoTable::default();
+        let logger = Logger { timestamps: false };
+        let mut state = DaemonState {
+            cfg: &cfg,
+            protos: &protos,
+            logger: &logger,
+            tracked_link: None,
+            warned_not_susceptible: false,
+            active_warnings: BTreeSet::new(),
+            last_dry_run_plan: None,
+        };
+
+        let res = state.reconcile(&mut backend);
+        assert!(
+            res.is_err(),
+            "reconcile should surface the failed route error"
+        );
+        assert_eq!(
+            backend.installed,
+            vec![(p2, GuardRouteType::Blackhole, 201, 95, false)],
+            "second prefix must still be installed despite first prefix failing"
+        );
+        assert_eq!(backend.deleted.len(), 1);
+        assert_eq!(backend.deleted[0].0, p_stale);
     }
 }
