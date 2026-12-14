@@ -193,7 +193,8 @@ pub fn is_relevant_route_event(msg: &RouteMessage, target_ifindex: u32) -> bool 
         .any(|attr| matches!(attr, RouteAttribute::Oif(oif) if *oif == target_ifindex))
 }
 
-/// Match an on-link kernel/RA global unicast `/64` route on `target_ifindex`.
+/// Match an on-link kernel/RA global unicast `/64` route on `target_ifindex`
+/// (excluding source-specific SADR routes).
 pub fn match_wan_prefix_route(msg: &RouteMessage, target_ifindex: u32) -> Option<MatchedWanPrefix> {
     if msg.header.address_family != AddressFamily::Inet6 {
         return None;
@@ -210,7 +211,7 @@ pub fn match_wan_prefix_route(msg: &RouteMessage, target_ifindex: u32) -> Option
     ) {
         return None;
     }
-    if msg.header.destination_prefix_length != 64 {
+    if msg.header.destination_prefix_length != 64 || msg.header.source_prefix_length != 0 {
         return None;
     }
 
@@ -244,7 +245,8 @@ pub fn match_wan_prefix_route(msg: &RouteMessage, target_ifindex: u32) -> Option
     })
 }
 
-/// Match any IPv6 `/64` `blackhole` or `unreachable` route in `RT_TABLE_MAIN`.
+/// Match any IPv6 `/64` `blackhole` or `unreachable` route in `RT_TABLE_MAIN`
+/// (excluding source-specific SADR routes).
 pub fn match_guard_route(msg: &RouteMessage) -> Option<GuardRoute> {
     if msg.header.address_family != AddressFamily::Inet6 {
         return None;
@@ -252,7 +254,7 @@ pub fn match_guard_route(msg: &RouteMessage) -> Option<GuardRoute> {
     if !is_main_table(msg) {
         return None;
     }
-    if msg.header.destination_prefix_length != 64 {
+    if msg.header.destination_prefix_length != 64 || msg.header.source_prefix_length != 0 {
         return None;
     }
 
@@ -1016,5 +1018,34 @@ mod tests {
             Some(100),
         );
         assert!(!is_relevant_route_event(&blackhole, 10));
+    }
+
+    #[test]
+    fn ignores_source_specific_sadr_routes() {
+        let p: Ipv6Addr = "2001:db8:cafe:1::".parse().unwrap();
+
+        let mut sadr = make_v6_route(
+            Some((p, 64)),
+            RouteType::Unicast,
+            RouteProtocol::Kernel,
+            RouteHeader::RT_TABLE_MAIN,
+            Some(10),
+            None,
+            Some(256),
+        );
+        sadr.header.source_prefix_length = 64;
+        assert!(match_wan_prefix_route(&sadr, 10).is_none());
+
+        let mut sadr_guard = make_v6_route(
+            Some((p, 64)),
+            RouteType::BlackHole,
+            RouteProtocol::Other(201),
+            RouteHeader::RT_TABLE_MAIN,
+            Some(1),
+            None,
+            Some(95),
+        );
+        sadr_guard.header.source_prefix_length = 64;
+        assert!(match_guard_route(&sadr_guard).is_none());
     }
 }
