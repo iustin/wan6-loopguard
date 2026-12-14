@@ -52,8 +52,8 @@ impl Palette {
         self.wrap("1", text)
     }
 
-    fn dim(&self, text: &str) -> String {
-        self.wrap("2", text)
+    fn cyan(&self, text: &str) -> String {
+        self.wrap("36", text)
     }
 
     fn green(&self, text: &str) -> String {
@@ -123,7 +123,7 @@ pub fn render_report(
                 let _ = writeln!(out, "  {}  {}", p.bold(target), p.red("NOT FOUND"));
             }
             None => {
-                let _ = writeln!(out, "  {}", p.dim("(no non-loopback interfaces found)"));
+                let _ = writeln!(out, "  {}", p.cyan("(no non-loopback interfaces found)"));
             }
         }
         return out;
@@ -144,9 +144,9 @@ pub fn render_report(
         let status = if link.is_susceptible() {
             p.yellow("susceptible (NOARP / POINTOPOINT)")
         } else if !link.is_up() {
-            p.dim("down, not susceptible")
+            p.cyan("down, not susceptible")
         } else {
-            p.dim("ethernet/broadcast (NDP active, not susceptible)")
+            p.cyan("ethernet/broadcast (NDP active, not susceptible)")
         };
 
         let padded_name = format!("{:<width$}", link.name, width = max_name_len);
@@ -193,7 +193,7 @@ pub fn render_report(
                 let _ = writeln!(
                     out,
                     "    {}",
-                    p.dim("no kernel/RA global /64 prefix or SLAAC address currently present")
+                    p.cyan("no kernel/RA global /64 prefix or SLAAC address currently present")
                 );
             }
             continue;
@@ -214,7 +214,7 @@ pub fn render_report(
                 }
                 None => "(SLAAC address, L=0 / off-link)".to_string(),
             };
-            let _ = writeln!(out, "    prefix   {prefix}/64  {}", p.dim(&source_desc));
+            let _ = writeln!(out, "    prefix   {prefix}/64  {}", p.cyan(&source_desc));
 
             // Gateway safety line
             let conflicts = conflicting_gateways(prefix, &gateways);
@@ -250,7 +250,7 @@ pub fn render_report(
                 let _ = writeln!(
                     out,
                     "    gateway  {}",
-                    p.dim("none in main table on this interface")
+                    p.cyan("none in main table on this interface")
                 );
             }
 
@@ -289,7 +289,7 @@ pub fn render_report(
                     let _ = writeln!(
                         out,
                         "    guard    none  {}",
-                        p.dim("(not needed on broadcast/NDP interface)")
+                        p.cyan("(not needed on broadcast/NDP interface)")
                     );
                 }
             } else {
@@ -302,7 +302,7 @@ pub fn render_report(
                                 "    guard    {}  {} {}",
                                 g.kind,
                                 p.green("PROTECTED"),
-                                p.dim(&format!("(proto {proto_label}, metric {gm} < {rm})"))
+                                p.cyan(&format!("(proto {proto_label}, metric {gm} < {rm})"))
                             );
                         }
                         (Some(gm), Some(rm)) => {
@@ -311,7 +311,7 @@ pub fn render_report(
                                 "    guard    {}  {} {}",
                                 g.kind,
                                 p.yellow("METRIC TOO HIGH"),
-                                p.dim(&format!(
+                                p.cyan(&format!(
                                     "(proto {proto_label}, guard metric {gm} >= RA metric {rm})"
                                 ))
                             );
@@ -322,7 +322,7 @@ pub fn render_report(
                                 "    guard    {}  {} {}",
                                 g.kind,
                                 p.green("PROTECTED"),
-                                p.dim(&format!("(proto {proto_label}, metric {gm})"))
+                                p.cyan(&format!("(proto {proto_label}, metric {gm})"))
                             );
                         }
                         _ => {
@@ -335,7 +335,7 @@ pub fn render_report(
                                 "    guard    {}  {} {}",
                                 g.kind,
                                 p.yellow("GUARD PRESENT (unknown metric)"),
-                                p.dim(&format!("(proto {proto_label}, {m_str})"))
+                                p.cyan(&format!("(proto {proto_label}, {m_str})"))
                             );
                         }
                     }
@@ -378,7 +378,7 @@ pub fn render_report(
                 g.kind,
                 g.prefix,
                 p.yellow("ORPHANED"),
-                p.dim(&format!("({metric_desc}; no matching active WAN prefix)"))
+                p.cyan(&format!("({metric_desc}; no matching active WAN prefix)"))
             );
         }
     }
@@ -543,6 +543,7 @@ mod tests {
         let colored = render_report(&links, &[], &routes, &protos, &cfg, true);
         assert!(colored.contains("\x1b[32mPROTECTED\x1b[0m"));
         assert!(colored.contains("\x1b[31mUNPROTECTED"));
+        assert!(colored.contains("\x1b[36methernet/broadcast"));
     }
 
     #[test]
