@@ -1,6 +1,6 @@
 [Unit]
 Description=Prevent IPv6 WAN /64 ping-pong routing loops on %i
-Documentation=https://datatracker.ietf.org/doc/html/rfc6164#section-5.1
+Documentation=man:wan6-loopguard(8) https://datatracker.ietf.org/doc/html/rfc6164#section-5.1
 After=network.target
 
 [Service]

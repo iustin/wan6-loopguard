@@ -1,0 +1,418 @@
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.\" Copyright (C) 2026 Iustin Pop
+.TH WAN6-LOOPGUARD 8 "2026-12-14" "wan6-loopguard 0.1.0" "System Manager's Manual"
+.SH NAME
+wan6-loopguard \- prevent IPv6 WAN /64 ping-pong routing loops on NOARP interfaces
+.SH SYNOPSIS
+.B wan6-loopguard
+.RI [ OPTIONS ]
+.br
+.B wan6-loopguard
+.B \-\-diagnose
+.RB [ \-i
+.IR iface ]
+.RB [ \-m
+.IR metric ]
+.RB [ \-p
+.IR proto ]
+.RB [ \-\-color
+.IR mode ]
+.br
+.B wan6-loopguard
+.B \-\-flush
+.RB [ \-p
+.IR proto ]
+.RB [ \-n ]
+.SH DESCRIPTION
+.B wan6-loopguard
+is a lightweight, fail-safe Linux daemon that prevents RFC 6164 Section 5.1
+IPv6 ping-pong routing loops on
+.B POINTOPOINT
+or
+.B NOARP
+WAN interfaces (such as PPPoE
+.IR ppp0 )
+while leaving kernel Router Advertisements (SLAAC) in charge of interface
+addresses, lifetimes, MTU, and default routing.
+.PP
+When an ISP routes a dynamic global
+.I /64
+prefix down a point-to-point tunnel, Linux binds only the router's own
+.I /128
+address in the
+.B local
+routing table (rule priority 0) and installs an on-link
+.I /64
+route (or, for
+.I L=0
+off-link Router Advertisements, relies on the
+.B default
+route) in
+.B main
+(rule priority 32766).
+Because
+.B NOARP
+interfaces do not perform Ethernet Neighbor Discovery, inbound traffic to
+unassigned addresses in the WAN
+.I /64
+misses
+.B local
+and is forwarded back out the same WAN interface, looping between the router
+and the ISP until the IPv6 Hop Limit expires.
+.PP
+.B wan6-loopguard
+subscribes to Linux
+.BR rtnetlink (7)
+link, IPv6 address, and IPv6 route notifications and maintains a lower-metric
+.B blackhole
+(or
+.BR unreachable )
+route in
+.B main
+for each active global unicast
+.I /64
+prefix on the watched interface, tagged with a dedicated route protocol ID
+(default
+.BR 201 ).
+Traffic destined for the router's own
+.I /128
+continues to match the higher-priority
+.B local
+table unaffected.
+.PP
+External deletion of a guard route tagged with the configured protocol triggers
+automatic self-healing.
+Transient reconciliation errors are retried with exponential backoff (1s to 30s),
+and Netlink receive-buffer overflows
+.RB ( ENOBUFS )
+trigger an immediate full resynchronization from kernel state.
+.SH OPTIONS
+.TP
+.BR \-i ", " \-\-interface " " \fIiface\fR
+Point-to-point or
+.B NOARP
+WAN interface to watch (default:
+.BR ppp0 ).
+In
+.B \-\-diagnose
+mode, restricts output to
+.I iface
+instead of listing all non-loopback interfaces.
+.TP
+.BR \-t ", " \-\-type " " \fItype\fR
+Guard route type:
+.B blackhole
+(silently drop packets without ICMPv6 backscatter) or
+.B unreachable
+(return rate-limited ICMPv6 Destination Unreachable per RFC 6164 Section 5.1).
+Default:
+.BR blackhole .
+.TP
+.BR \-m ", " \-\-metric " " \fInum\fR
+Positive integer route metric
+.RB ( >= 1 ,
+default:
+.BR 95 ).
+Must be lower than the kernel/RA
+.I /64
+prefix route metric (typically
+.B 256
+for kernel SLAAC or
+.B 100
+under NetworkManager).
+In
+.B \-\-diagnose
+mode, warns if any active WAN prefix has a route metric
+.BR <= " " \fInum\fR.
+.TP
+.BR \-p ", " \-\-proto " " \fIid\fR|\fIname\fR
+Dedicated
+.BR ip-route (8)
+protocol ID (1\(en255) or symbolic name resolved from
+.I /etc/iproute2/rt_protos.d/*.conf
+and
+.I rt_protos
+(default:
+.BR 201 ).
+Kernel and well-known routing-daemon protocol identifiers
+.RB ( unspec ,
+.BR redirect ,
+.BR kernel ,
+.BR boot ,
+.BR static ,
+.BR ra ,
+.BR dhcp ,
+.BR bird ,
+.BR zebra ,
+.BR babel ,
+.BR bgp ,
+.BR ospf ,
+etc.) are rejected to prevent accidental deletion of unrelated routes.
+.TP
+.BR \-n ", " \-\-dry\-run
+Log intended Netlink route operations prefixed with
+.B [dry-run]
+without modifying the kernel routing table.
+Supported in daemon mode and with
+.BR \-\-flush .
+.TP
+.BR \-f ", " \-\-force
+Allow guarding an interface that lacks both
+.B IFF_NOARP
+and
+.B IFF_POINTOPOINT
+flags.
+Do not use on shared broadcast Ethernet segments where other hosts occupy the
+.IR /64 .
+.TP
+.B \-\-diagnose
+Inspect network interfaces, link flags, active kernel/RA global
+.I /64
+prefixes and
+.I L=0
+dynamic SLAAC addresses, gateway safety, active guard routes, orphaned guard
+routes, and
+.I rt_protos
+mapping, then exit without modifying system state.
+Does not require root privileges or
+.BR CAP_NET_ADMIN .
+.TP
+.B \-\-flush
+Remove all IPv6
+.I /64
+.B blackhole
+and
+.B unreachable
+guard routes in
+.B RT_TABLE_MAIN
+tagged with
+.B \-\-proto
+and exit.
+Used by
+.B systemd
+.I ExecStopPost
+as a
+.BR SIGKILL /OOM
+fallback while still enforcing reserved-protocol validation.
+.TP
+.BR \-\-color " " \fImode\fR
+Control ANSI color output for
+.BR \-\-diagnose :
+.B auto
+(enable on a TTY unless
+.B NO_COLOR
+is set and non-empty; also honors
+.BR CLICOLOR_FORCE ),
+.BR always ,
+or
+.BR never .
+Default:
+.BR auto .
+.TP
+.BR \-h ", " \-\-help
+Print usage summary and exit 0.
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit 0.
+.SH SAFETY GUARDRAILS
+.TP
+.B Interface flag check
+Interfaces without
+.B IFF_NOARP
+or
+.B IFF_POINTOPOINT
+are refused unless
+.B \-\-force
+is specified, preventing accidental blackholing of Ethernet LAN/WAN neighbors.
+.TP
+.B Global gateway protection
+If any IPv6 unicast route on the watched interface (including
+.B RTA_MULTIPATH
+nexthops) uses a gateway address inside a candidate WAN
+.IR /64 ,
+that prefix is skipped and an error is logged rather than breaking outbound
+IPv6 connectivity.
+.TP
+.B Non-clobbering metric check
+If an on-link kernel/RA
+.I /64
+route has a metric
+.B <=
+the configured guard metric, or any route not tagged with
+.B \-\-proto
+already occupies
+.RI ( prefix /64,
+.IR metric )
+in
+.BR main ,
+installation is skipped.
+Fresh guard routes are installed with
+.B NLM_F_CREATE | NLM_F_EXCL
+so the kernel rejects any concurrent collision with a foreign route.
+.TP
+.B Multi-WAN instances
+Each daemon instance manages all
+.I /64
+guard routes tagged with its configured
+.B \-\-proto
+in
+.BR main .
+When running multiple template instances (e.g.,
+.I wan6-loopguard@ppp0.service
+and
+.IR wan6-loopguard@ppp1.service ),
+assign a distinct
+.B PROTO
+to each instance so they do not delete each other's routes while running or
+on shutdown.
+.SH SIGNALS
+.TP
+.BR SIGINT ", " SIGTERM ", " SIGHUP
+Handled synchronously via
+.BR signalfd (2)
+inside the main
+.BR poll (2)
+loop.
+Upon receipt,
+.B wan6-loopguard
+removes all IPv6
+.I /64
+.B blackhole
+and
+.B unreachable
+guard routes in
+.B main
+tagged with
+.B \-\-proto
+and exits.
+.SH EXIT STATUS
+.TP
+.B 0
+Normal termination (including
+.BR \-\-help ,
+.BR \-\-version ,
+.BR \-\-diagnose ,
+successful
+.BR \-\-flush ,
+or clean shutdown after
+.BR SIGINT / SIGTERM / SIGHUP ).
+.TP
+.B 1
+Runtime error (Netlink socket failure, initial reconciliation failure, or
+cleanup error).
+.TP
+.B 2
+Invalid command-line arguments or reserved protocol identifier.
+The shipped
+.B systemd
+unit sets
+.I RestartPreventExitStatus=2
+to avoid restart loops on configuration errors.
+.SH ENVIRONMENT
+.TP
+.B JOURNAL_STREAM
+When set (for example under
+.BR systemd (1)),
+timestamp prefixes are omitted from log lines to avoid duplicate timestamps in
+.BR journalctl (1).
+.TP
+.B NO_COLOR
+When set to a non-empty value, disables ANSI colors in
+.B \-\-diagnose
+under
+.BR "\-\-color auto" .
+.TP
+.B CLICOLOR_FORCE
+When set to a non-empty value other than
+.BR 0 ,
+forces ANSI colors in
+.B \-\-diagnose
+under
+.BR "\-\-color auto"
+(unless
+.B NO_COLOR
+is also set).
+.SH FILES
+.TP
+.I /etc/iproute2/rt_protos.d/wan6-loopguard.conf
+Optional
+.BR iproute2
+drop-in mapping protocol ID
+.B 201
+to
+.BR wan6-loopguard .
+.TP
+.I /etc/iproute2/rt_protos
+.TQ
+.I /usr/share/iproute2/rt_protos
+.TQ
+.I /usr/share/iproute2/rt_protos.d/*.conf
+Protocol name tables read in
+.B iproute2
+6.x precedence order.
+.TP
+.I /etc/systemd/system/wan6-loopguard@.service
+Hardened
+.B systemd
+template unit running with
+.I DynamicUser=yes
+and
+.B CAP_NET_ADMIN
+only.
+.SH EXAMPLES
+Inspect interfaces, gateways, and protection status without root privileges:
+.PP
+.RS 4
+.EX
+wan6-loopguard \-\-diagnose
+.EE
+.RE
+.PP
+Preview route actions on
+.I ppp0
+without modifying the routing table:
+.PP
+.RS 4
+.EX
+wan6-loopguard \-i ppp0 \-\-dry\-run
+.EE
+.RE
+.PP
+Enable and start the
+.B systemd
+service for
+.IR ppp0 :
+.PP
+.RS 4
+.EX
+systemctl enable \-\-now wan6-loopguard@ppp0.service
+.EE
+.RE
+.PP
+Switch an instance to RFC 6164
+.B unreachable
+routes via a
+.B systemd
+drop-in:
+.PP
+.RS 4
+.EX
+systemctl edit wan6-loopguard@ppp0.service
+# [Service]
+# Environment=TYPE=unreachable
+.EE
+.RE
+.SH SEE ALSO
+.BR ip-route (8),
+.BR rtnetlink (7),
+.BR systemd.service (5),
+.BR signalfd (2)
+.PP
+RFC 6164 Section 5.1:
+.I Using 127-Bit IPv6 Prefixes on Inter-Router Links
+.SH AUTHOR
+Iustin Pop <iustin@k1024.org>
+.SH COPYRIGHT
+Copyright \(co 2026 Iustin Pop.
+Licensed under the GNU General Public License, version 2 or later
+(GPL-2.0-or-later).
