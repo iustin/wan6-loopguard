@@ -99,8 +99,13 @@ Requires a Rust toolchain (`rustc >= 1.71`). All four crate dependencies
 also packaged in Debian 13 (`trixie`).
 
 ```bash
-cargo build --release
+make release   # or: cargo build --release --locked
 ```
+
+Other handy `Makefile` targets: `make test` (unit tests), `make check`
+(`fmt`, `clippy`, and unit tests), `make test-netns` (real-kernel
+integration tests inside an unprivileged `unshare -rn` network namespace),
+and `sudo make install` (supports `PREFIX` and `DESTDIR`).
 
 ### Dry-Run Test
 
