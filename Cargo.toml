@@ -1,0 +1,19 @@
+[package]
+name = "wan6-loopguard"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+authors = ["Iustin Pop <iustin@k1024.org>"]
+license = "GPL-2.0-or-later"
+description = "Prevent IPv6 WAN /64 ping-pong routing loops on NOARP/point-to-point Linux interfaces"
+
+[dependencies]
+libc = "0.2"
+netlink-packet-core = "0.7"
+netlink-packet-route = "0.21"
+netlink-sys = "0.8"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
