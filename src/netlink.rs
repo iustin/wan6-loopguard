@@ -66,26 +66,42 @@ impl MonitorSocket {
     }
 
     /// Drain all currently queued Netlink datagrams without blocking.
+    ///
+    /// On `ENOBUFS` or datagram truncation (`MSG_TRUNC`), continues draining
+    /// any remaining queued datagrams before returning `MonitorError::Overflow`
+    /// so the caller's subsequent resync sees a clean socket.
     pub fn drain_events(&self) -> Result<Vec<MonitorEvent>, MonitorError> {
         let mut events = Vec::new();
         let mut buf = vec![0u8; RECV_BUF_SIZE];
+        let mut overflowed = false;
 
         loop {
             let mut slice = buf.as_mut_slice();
-            match self.sock.recv_from(&mut slice, 0) {
+            match self.sock.recv_from(&mut slice, libc::MSG_TRUNC) {
                 Ok((n, _addr)) => {
                     if n == 0 {
                         break;
                     }
-                    parse_monitor_datagram(&buf[..n], &mut events);
+                    if n > buf.len() {
+                        // Datagram was truncated; force a full resync after draining.
+                        overflowed = true;
+                        continue;
+                    }
+                    if !overflowed {
+                        parse_monitor_datagram(&buf[..n], &mut events);
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => {
-                    return Err(MonitorError::Overflow);
+                    overflowed = true;
                 }
                 Err(err) => return Err(MonitorError::Io(err)),
             }
+        }
+
+        if overflowed {
+            return Err(MonitorError::Overflow);
         }
 
         Ok(events)

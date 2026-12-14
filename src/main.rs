@@ -188,6 +188,26 @@ fn run_diagnose(cfg: &DiagnoseConfig, protos: &ProtoTable) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonitorPollAction {
+    Idle,
+    /// Socket is readable or has a pending socket error (e.g. `ENOBUFS` sets
+    /// `POLLERR` on Netlink sockets); drain to read events or clear `ENOBUFS`.
+    Drain,
+    /// Socket hung up or descriptor invalid.
+    Closed,
+}
+
+fn classify_monitor_revents(revents: libc::c_short) -> MonitorPollAction {
+    if (revents & (libc::POLLHUP | libc::POLLNVAL)) != 0 {
+        MonitorPollAction::Closed
+    } else if (revents & (libc::POLLIN | libc::POLLERR)) != 0 {
+        MonitorPollAction::Drain
+    } else {
+        MonitorPollAction::Idle
+    }
+}
+
 struct DaemonState<'a> {
     cfg: &'a Config,
     protos: &'a ProtoTable,
@@ -402,13 +422,12 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
             return ExitCode::SUCCESS;
         }
 
-        if (pollfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-            logger.log("error: RTNETLINK monitor socket closed unexpectedly");
-            break;
-        }
-
-        if (pollfds[0].revents & libc::POLLIN) != 0 {
-            match monitor.drain_events() {
+        match classify_monitor_revents(pollfds[0].revents) {
+            MonitorPollAction::Closed => {
+                logger.log("error: RTNETLINK monitor socket closed unexpectedly");
+                break;
+            }
+            MonitorPollAction::Drain => match monitor.drain_events() {
                 Ok(events) => {
                     let mut needs_reconcile = false;
                     let current_ifindex = state.tracked_link.as_ref().map(|l| l.index);
@@ -447,10 +466,41 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
                     logger.log(&format!("error: RTNETLINK monitor read failed: {err}"));
                     break;
                 }
-            }
+            },
+            MonitorPollAction::Idle => {}
         }
     }
 
     let _ = client.flush_proto_routes(cfg.proto, cfg.dry_run, |line| logger.log(line));
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_revents_drains_on_pollerr_so_enobufs_resyncs() {
+        assert_eq!(classify_monitor_revents(0), MonitorPollAction::Idle);
+        assert_eq!(
+            classify_monitor_revents(libc::POLLIN),
+            MonitorPollAction::Drain
+        );
+        assert_eq!(
+            classify_monitor_revents(libc::POLLERR),
+            MonitorPollAction::Drain
+        );
+        assert_eq!(
+            classify_monitor_revents(libc::POLLIN | libc::POLLERR),
+            MonitorPollAction::Drain
+        );
+        assert_eq!(
+            classify_monitor_revents(libc::POLLHUP),
+            MonitorPollAction::Closed
+        );
+        assert_eq!(
+            classify_monitor_revents(libc::POLLNVAL),
+            MonitorPollAction::Closed
+        );
+    }
 }
