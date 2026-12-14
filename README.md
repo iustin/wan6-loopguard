@@ -5,6 +5,9 @@ routing loops** on `NOARP` / point-to-point interfaces (such as PPPoE
 `ppp0`) using direct `RTNETLINK`—while leaving kernel Router
 Advertisements (SLAAC) fully in charge of your WAN interface.
 
+[![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/iustin/wan6-loopguard/rust.yml?branch=main)](https://github.com/iustin/wan6-loopguard/actions/workflows/rust.yml)
+[![Code coverage](https://img.shields.io/codecov/c/github/iustin/wan6-loopguard)](https://codecov.io/gh/iustin/wan6-loopguard)
+
 ## Why This Exists
 
 In a few words, because I was annoyed by getting a storm of `router IN=ppp0
