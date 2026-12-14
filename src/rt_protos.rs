@@ -58,12 +58,24 @@ impl ProtoTable {
         Self::load_from_roots(&roots)
     }
 
-    /// Load protocol mappings from an ordered list of iproute2 directories.
-    /// Later directories override earlier ones.
+    /// Load protocol mappings from an ordered list of iproute2 directories
+    /// (lowest precedence first, e.g. `[/usr/share/iproute2, /etc/iproute2]`).
+    ///
+    /// Mirrors `iproute2` 6.x semantics: if a higher-precedence `rt_protos`
+    /// base file exists (e.g. `/etc/iproute2/rt_protos`), it is loaded instead
+    /// of lower-precedence base files, followed by `rt_protos.d/*.conf` drop-ins
+    /// from lowest to highest precedence.
     pub fn load_from_roots(roots: &[&Path]) -> Self {
         let mut table = Self::default();
+        if let Some(base_file) = roots
+            .iter()
+            .rev()
+            .map(|r| r.join("rt_protos"))
+            .find(|p| p.is_file())
+        {
+            table.load_file(&base_file);
+        }
         for root in roots {
-            table.load_file(&root.join("rt_protos"));
             table.load_dropin_dir(&root.join("rt_protos.d"));
         }
         table
@@ -150,12 +162,16 @@ impl ProtoTable {
     }
 
     fn insert(&mut self, id: u8, name: String) {
-        if let Some(old_name) = self.by_id.insert(id, name.clone()) {
+        if let Some(old_id) = self.by_name.insert(name.clone(), id) {
+            if old_id != id && self.by_id.get(&old_id) == Some(&name) {
+                self.by_id.remove(&old_id);
+            }
+        }
+        if let Some(old_name) = self.by_id.insert(id, name) {
             if self.by_name.get(&old_name) == Some(&id) {
                 self.by_name.remove(&old_name);
             }
         }
-        self.by_name.insert(name, id);
     }
 }
 
@@ -323,5 +339,15 @@ mod tests {
 
         assert_eq!(table.resolve_safe_proto("201"), Ok(201));
         assert_eq!(table.resolve_safe_proto("wan6-loopguard"), Ok(201));
+    }
+
+    #[test]
+    fn remapping_name_to_new_id_clears_stale_reverse_entry() {
+        let mut table = ProtoTable::default();
+        table.insert(201, "wan6-loopguard".to_string());
+        table.insert(202, "wan6-loopguard".to_string());
+        assert_eq!(table.name_for(201), None);
+        assert_eq!(table.name_for(202), Some("wan6-loopguard"));
+        assert_eq!(table.resolve_safe_proto("wan6-loopguard"), Ok(202));
     }
 }
