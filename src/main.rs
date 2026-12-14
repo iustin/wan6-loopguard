@@ -2,13 +2,137 @@
 // Copyright (C) 2026 Iustin Pop
 
 mod cli;
+mod diagnose;
+mod filter;
+mod netlink;
 mod rt_protos;
 
 use std::env;
+use std::io;
+use std::mem;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::process::ExitCode;
 
-use crate::cli::{parse_args, usage, Action};
+use crate::cli::{parse_args, usage, Action, Config, DiagnoseConfig};
+use crate::diagnose::{render_report, should_use_color};
+use crate::filter::{compute_reconcile_plan, is_relevant_route_event, LinkInfo, ReconcilePlan};
+use crate::netlink::{MonitorError, MonitorEvent, NetlinkClient};
 use crate::rt_protos::ProtoTable;
+
+struct Logger {
+    timestamps: bool,
+}
+
+impl Logger {
+    fn new() -> Self {
+        // systemd/journald already prefixes every log line with a timestamp.
+        let timestamps = env::var_os("JOURNAL_STREAM").is_none();
+        Self { timestamps }
+    }
+
+    fn log(&self, msg: &str) {
+        if self.timestamps {
+            let ts = format_local_timestamp();
+            eprintln!("{ts} {msg}");
+        } else {
+            eprintln!("{msg}");
+        }
+    }
+}
+
+fn format_local_timestamp() -> String {
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return "0000-00-00 00:00:00".to_string();
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+        )
+    }
+}
+
+/// RAII wrapper around a Linux `signalfd` for clean, race-free `SIGINT` and
+/// `SIGTERM` handling inside `poll()`.
+struct SignalFd {
+    fd: RawFd,
+}
+
+impl SignalFd {
+    fn new() -> io::Result<Self> {
+        unsafe {
+            let mut mask: libc::sigset_t = mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGINT);
+            libc::sigaddset(&mut mask, libc::SIGTERM);
+
+            if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { fd })
+        }
+    }
+
+    /// Drain pending signal info and return the first received signal number.
+    fn read_signal(&self) -> io::Result<Option<i32>> {
+        let mut sig_num = None;
+        let mut info: libc::signalfd_siginfo = unsafe { mem::zeroed() };
+        let size = mem::size_of::<libc::signalfd_siginfo>();
+
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.fd,
+                    &mut info as *mut libc::signalfd_siginfo as *mut libc::c_void,
+                    size,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n as usize == size && sig_num.is_none() {
+                sig_num = Some(info.ssi_signo as i32);
+            }
+            if (n as usize) < size {
+                break;
+            }
+        }
+        Ok(sig_num)
+    }
+}
+
+impl AsRawFd for SignalFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd
+    }
+}
+
+impl Drop for SignalFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let protos = ProtoTable::load_system();
@@ -29,27 +153,304 @@ fn main() -> ExitCode {
             println!("wan6-loopguard {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Action::Diagnose(cfg) => {
-            eprintln!(
-                "diagnose not yet implemented (proto={}, metric={}, color={:?}, iface={:?})",
-                protos.format_proto(cfg.proto),
-                cfg.metric,
-                cfg.color,
-                cfg.interface,
-            );
-            ExitCode::FAILURE
+        Action::Diagnose(cfg) => run_diagnose(&cfg, &protos),
+        Action::Run(cfg) => run_daemon(&cfg, &protos),
+    }
+}
+
+fn run_diagnose(cfg: &DiagnoseConfig, protos: &ProtoTable) -> ExitCode {
+    let mut client = match NetlinkClient::open_command_only() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: failed to open RTNETLINK socket: {err}");
+            return ExitCode::FAILURE;
         }
-        Action::Run(cfg) => {
-            eprintln!(
-                "daemon loop not yet implemented (iface={}, type={}, metric={}, proto={}, dry_run={}, force={})",
-                cfg.interface,
-                cfg.route_type,
-                cfg.metric,
-                protos.format_proto(cfg.proto),
-                cfg.dry_run,
-                cfg.force,
-            );
-            ExitCode::FAILURE
+    };
+
+    let links = match client.dump_links() {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("error: failed to dump links: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let routes = match client.dump_ipv6_routes() {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: failed to dump IPv6 routes: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let report = render_report(&links, &routes, protos, cfg, should_use_color(cfg.color));
+    print!("{report}");
+    ExitCode::SUCCESS
+}
+
+struct DaemonState<'a> {
+    cfg: &'a Config,
+    protos: &'a ProtoTable,
+    logger: &'a Logger,
+    tracked_link: Option<LinkInfo>,
+    warned_not_susceptible: bool,
+    last_dry_run_plan: Option<ReconcilePlan>,
+}
+
+impl<'a> DaemonState<'a> {
+    fn reconcile(&mut self, client: &mut NetlinkClient) -> io::Result<()> {
+        let links = client.dump_links()?;
+        self.tracked_link = links
+            .into_iter()
+            .find(|link| link.name == self.cfg.interface);
+
+        let effective_ifindex = match &self.tracked_link {
+            Some(link) if link.is_susceptible() || self.cfg.force => {
+                self.warned_not_susceptible = false;
+                Some(link.index)
+            }
+            Some(link) => {
+                if !self.warned_not_susceptible {
+                    self.logger.log(&format!(
+                        "WARNING: interface '{}' [{}] lacks IFF_NOARP and IFF_POINTOPOINT; refusing to guard a broadcast/NDP interface without --force",
+                        link.name,
+                        link.format_flags()
+                    ));
+                    self.warned_not_susceptible = true;
+                }
+                None
+            }
+            None => {
+                self.warned_not_susceptible = false;
+                None
+            }
+        };
+
+        let routes = client.dump_ipv6_routes()?;
+        let plan = compute_reconcile_plan(
+            &routes,
+            effective_ifindex,
+            self.cfg.route_type,
+            self.cfg.metric,
+            self.cfg.proto,
+        );
+
+        // Avoid repeating identical [dry-run] output on periodic RA refreshes.
+        if self.cfg.dry_run && self.last_dry_run_plan.as_ref() == Some(&plan) {
+            return Ok(());
+        }
+
+        for (prefix, conflicts) in &plan.skipped_gateway_conflicts {
+            let gw_list = conflicts
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.logger.log(&format!(
+                "ERROR: refusing to guard {prefix}/64 on {}: active gateway {gw_list} lies inside this /64",
+                self.cfg.interface
+            ));
+        }
+
+        for (prefix, ra_metric) in &plan.metric_warnings {
+            self.logger.log(&format!(
+                "WARNING: {prefix}/64 on {} has kernel/RA metric {ra_metric} <= guard metric {}; guard route will not take precedence",
+                self.cfg.interface, self.cfg.metric
+            ));
+        }
+
+        let proto_desc = self.protos.format_proto(self.cfg.proto);
+
+        // Install/replace desired routes first, then prune stale ones so
+        // metric or type changes remain hitless.
+        for prefix in &plan.to_install {
+            if self.cfg.dry_run {
+                self.logger.log(&format!(
+                    "[dry-run] replace {} {prefix}/64 proto {proto_desc} metric {}",
+                    self.cfg.route_type, self.cfg.metric
+                ));
+            } else {
+                client.replace_guard_route(
+                    *prefix,
+                    self.cfg.route_type,
+                    self.cfg.proto,
+                    self.cfg.metric,
+                )?;
+                self.logger.log(&format!(
+                    "installed {} {prefix}/64 proto {proto_desc} metric {}",
+                    self.cfg.route_type, self.cfg.metric
+                ));
+            }
+        }
+
+        for guard in &plan.to_delete {
+            let metric_desc = guard
+                .metric
+                .map(|m| format!(" metric {m}"))
+                .unwrap_or_default();
+            if self.cfg.dry_run {
+                self.logger.log(&format!(
+                    "[dry-run] delete {} {}/64 proto {proto_desc}{metric_desc}",
+                    guard.kind, guard.prefix
+                ));
+            } else {
+                client.delete_guard_route(guard.prefix, guard.kind, guard.proto, guard.metric)?;
+                self.logger.log(&format!(
+                    "removed {} {}/64 proto {proto_desc}{metric_desc}",
+                    guard.kind, guard.prefix
+                ));
+            }
+        }
+
+        if self.cfg.dry_run {
+            self.last_dry_run_plan = Some(plan);
+        }
+
+        Ok(())
+    }
+}
+
+fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
+    let logger = Logger::new();
+
+    let sigfd = match SignalFd::new() {
+        Ok(s) => s,
+        Err(err) => {
+            logger.log(&format!("error: failed to initialize signalfd: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (mut client, monitor) = match NetlinkClient::open_with_monitor() {
+        Ok(pair) => pair,
+        Err(err) => {
+            logger.log(&format!("error: failed to open RTNETLINK sockets: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mode_tag = if cfg.dry_run { " [dry-run]" } else { "" };
+    logger.log(&format!(
+        "starting wan6-loopguard{mode_tag} on interface '{}' (type={}, metric={}, proto={})",
+        cfg.interface,
+        cfg.route_type,
+        cfg.metric,
+        protos.format_proto(cfg.proto),
+    ));
+
+    let mut state = DaemonState {
+        cfg,
+        protos,
+        logger: &logger,
+        tracked_link: None,
+        warned_not_susceptible: false,
+        last_dry_run_plan: None,
+    };
+
+    if let Err(err) = state.reconcile(&mut client) {
+        logger.log(&format!("error: initial reconciliation failed: {err}"));
+        return ExitCode::FAILURE;
+    }
+
+    if state.tracked_link.is_none() {
+        logger.log(&format!(
+            "interface '{}' is not present yet; waiting for RTNETLINK events",
+            cfg.interface
+        ));
+    }
+
+    let mut pollfds = [
+        libc::pollfd {
+            fd: monitor.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: sigfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+
+    loop {
+        pollfds[0].revents = 0;
+        pollfds[1].revents = 0;
+
+        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            logger.log(&format!("error: poll failed: {err}"));
+            break;
+        }
+
+        if (pollfds[1].revents & libc::POLLIN) != 0 {
+            let sig = sigfd.read_signal().ok().flatten();
+            let sig_name = match sig {
+                Some(libc::SIGINT) => "SIGINT",
+                Some(libc::SIGTERM) => "SIGTERM",
+                _ => "signal",
+            };
+            logger.log(&format!("received {sig_name}; cleaning up routes"));
+            if let Err(err) = client.flush_proto_routes(cfg.proto, cfg.dry_run, |line| {
+                logger.log(line);
+            }) {
+                logger.log(&format!("warning: route cleanup failed: {err}"));
+            }
+            return ExitCode::SUCCESS;
+        }
+
+        if (pollfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            logger.log("error: RTNETLINK monitor socket closed unexpectedly");
+            break;
+        }
+
+        if (pollfds[0].revents & libc::POLLIN) != 0 {
+            match monitor.drain_events() {
+                Ok(events) => {
+                    let mut needs_reconcile = false;
+                    let current_ifindex = state.tracked_link.as_ref().map(|l| l.index);
+
+                    for event in events {
+                        match event {
+                            MonitorEvent::NewLink(link) | MonitorEvent::DelLink(link) => {
+                                if link.name == cfg.interface || current_ifindex == Some(link.index)
+                                {
+                                    needs_reconcile = true;
+                                }
+                            }
+                            MonitorEvent::NewRoute(route) | MonitorEvent::DelRoute(route) => {
+                                if let Some(idx) = current_ifindex {
+                                    if is_relevant_route_event(&route, idx) {
+                                        needs_reconcile = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if needs_reconcile {
+                        if let Err(err) = state.reconcile(&mut client) {
+                            logger.log(&format!("warning: reconciliation failed: {err}"));
+                        }
+                    }
+                }
+                Err(MonitorError::Overflow) => {
+                    logger.log("warning: RTNETLINK receive buffer overflow (ENOBUFS); resyncing");
+                    if let Err(err) = state.reconcile(&mut client) {
+                        logger.log(&format!("warning: resync failed: {err}"));
+                    }
+                }
+                Err(MonitorError::Io(err)) => {
+                    logger.log(&format!("error: RTNETLINK monitor read failed: {err}"));
+                    break;
+                }
+            }
         }
     }
+
+    let _ = client.flush_proto_routes(cfg.proto, cfg.dry_run, |line| logger.log(line));
+    ExitCode::FAILURE
 }

@@ -1,0 +1,868 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Iustin Pop
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv6Addr;
+
+use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
+use netlink_packet_route::route::{
+    RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteType,
+};
+use netlink_packet_route::AddressFamily;
+
+use crate::cli::GuardRouteType;
+
+/// Summary of a Linux network interface obtained from RTNETLINK.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkInfo {
+    pub index: u32,
+    pub name: String,
+    pub flags: LinkFlags,
+}
+
+impl LinkInfo {
+    /// Extract basic link info from a `LinkMessage`.
+    pub fn from_link_message(msg: &LinkMessage) -> Option<Self> {
+        let name = msg.attributes.iter().find_map(|attr| match attr {
+            LinkAttribute::IfName(n) => Some(n.clone()),
+            _ => None,
+        })?;
+        Some(Self {
+            index: msg.header.index,
+            name,
+            flags: msg.header.flags,
+        })
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        self.flags.contains(LinkFlags::Loopback)
+    }
+
+    pub fn is_up(&self) -> bool {
+        self.flags.contains(LinkFlags::Up)
+    }
+
+    /// True if this interface is susceptible to RFC 6164 Section 5.1 ping-pong
+    /// routing loops (non-loopback interface with `IFF_NOARP` or
+    /// `IFF_POINTOPOINT`).
+    pub fn is_susceptible(&self) -> bool {
+        !self.is_loopback()
+            && (self.flags.contains(LinkFlags::Noarp)
+                || self.flags.contains(LinkFlags::Pointopoint))
+    }
+
+    /// Format key flags in familiar `ip link` style (e.g. `UP, POINTOPOINT, NOARP`).
+    pub fn format_flags(&self) -> String {
+        let mut names = Vec::new();
+        if self.flags.contains(LinkFlags::Up) {
+            names.push("UP");
+        }
+        if self.flags.contains(LinkFlags::LowerUp) {
+            names.push("LOWER_UP");
+        }
+        if self.flags.contains(LinkFlags::Broadcast) {
+            names.push("BROADCAST");
+        }
+        if self.flags.contains(LinkFlags::Loopback) {
+            names.push("LOOPBACK");
+        }
+        if self.flags.contains(LinkFlags::Pointopoint) {
+            names.push("POINTOPOINT");
+        }
+        if self.flags.contains(LinkFlags::Noarp) {
+            names.push("NOARP");
+        }
+        if self.flags.contains(LinkFlags::Multicast) {
+            names.push("MULTICAST");
+        }
+        if names.is_empty() {
+            "DOWN".to_string()
+        } else {
+            names.join(", ")
+        }
+    }
+}
+
+/// An active kernel/RA on-link global unicast `/64` route on a WAN interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedWanPrefix {
+    pub prefix: Ipv6Addr,
+    pub protocol: RouteProtocol,
+    pub metric: Option<u32>,
+}
+
+/// An existing IPv6 `/64` `blackhole` or `unreachable` guard route in `main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardRoute {
+    pub prefix: Ipv6Addr,
+    pub kind: GuardRouteType,
+    pub proto: u8,
+    pub metric: Option<u32>,
+}
+
+/// An IPv6 gateway (`RTA_GATEWAY`) route on an interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayInfo {
+    pub gateway: Ipv6Addr,
+    pub is_default: bool,
+}
+
+/// Desired set of Netlink route operations to synchronize guard routes with
+/// current kernel state.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReconcilePlan {
+    /// Prefixes that need a guard route installed/replaced.
+    pub to_install: Vec<Ipv6Addr>,
+    /// Existing guard routes tagged with our protocol that are stale or
+    /// mismatched (wrong type/metric) and should be deleted.
+    pub to_delete: Vec<GuardRoute>,
+    /// Matched prefixes skipped because a gateway on the same interface lies
+    /// inside that `/64`.
+    pub skipped_gateway_conflicts: Vec<(Ipv6Addr, Vec<Ipv6Addr>)>,
+    /// Matched prefixes whose kernel/RA metric is `<=` the configured guard
+    /// metric (guard route would not take precedence).
+    pub metric_warnings: Vec<(Ipv6Addr, u32)>,
+}
+
+/// Returns `true` iff `addr` lies in the IANA IPv6 Global Unicast range `2000::/3`.
+pub fn is_global_unicast_ipv6(addr: Ipv6Addr) -> bool {
+    (addr.octets()[0] & 0xe0) == 0x20
+}
+
+/// Returns `true` iff `addr` lies in `fe80::/10` (IPv6 link-local).
+pub fn is_link_local_ipv6(addr: Ipv6Addr) -> bool {
+    (addr.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// Mask off the lower 64 bits to obtain the canonical `/64` network prefix.
+pub fn ipv6_prefix_64(addr: Ipv6Addr) -> Ipv6Addr {
+    let mut octets = addr.octets();
+    octets[8..].fill(0);
+    Ipv6Addr::from(octets)
+}
+
+/// Returns `true` iff `addr` falls within `prefix/64`.
+pub fn addr_in_prefix_64(addr: Ipv6Addr, prefix: Ipv6Addr) -> bool {
+    ipv6_prefix_64(addr) == ipv6_prefix_64(prefix)
+}
+
+/// Resolve the effective routing table ID for a `RouteMessage`, honoring
+/// `RTA_TABLE` when present.
+pub fn effective_table(msg: &RouteMessage) -> u32 {
+    msg.attributes
+        .iter()
+        .find_map(|attr| match attr {
+            RouteAttribute::Table(t) => Some(*t),
+            _ => None,
+        })
+        .unwrap_or_else(|| u32::from(msg.header.table))
+}
+
+/// Returns `true` iff the route belongs to `RT_TABLE_MAIN` (254).
+pub fn is_main_table(msg: &RouteMessage) -> bool {
+    effective_table(msg) == u32::from(RouteHeader::RT_TABLE_MAIN)
+}
+
+/// Returns `true` if a `RouteMessage` event could affect reconciliation for
+/// `target_ifindex` (an IPv6 `main`-table unicast route on that interface).
+pub fn is_relevant_route_event(msg: &RouteMessage, target_ifindex: u32) -> bool {
+    if msg.header.address_family != AddressFamily::Inet6
+        || !is_main_table(msg)
+        || msg.header.kind != RouteType::Unicast
+    {
+        return false;
+    }
+
+    msg.attributes
+        .iter()
+        .any(|attr| matches!(attr, RouteAttribute::Oif(oif) if *oif == target_ifindex))
+}
+
+/// Match an on-link kernel/RA global unicast `/64` route on `target_ifindex`.
+pub fn match_wan_prefix_route(msg: &RouteMessage, target_ifindex: u32) -> Option<MatchedWanPrefix> {
+    if msg.header.address_family != AddressFamily::Inet6 {
+        return None;
+    }
+    if !is_main_table(msg) {
+        return None;
+    }
+    if msg.header.kind != RouteType::Unicast {
+        return None;
+    }
+    if !matches!(
+        msg.header.protocol,
+        RouteProtocol::Kernel | RouteProtocol::Ra
+    ) {
+        return None;
+    }
+    if msg.header.destination_prefix_length != 64 {
+        return None;
+    }
+
+    let mut dst: Option<Ipv6Addr> = None;
+    let mut oif: Option<u32> = None;
+    let mut metric: Option<u32> = None;
+
+    for attr in &msg.attributes {
+        match attr {
+            RouteAttribute::Destination(RouteAddress::Inet6(addr)) => dst = Some(*addr),
+            RouteAttribute::Oif(idx) => oif = Some(*idx),
+            RouteAttribute::Priority(prio) => metric = Some(*prio),
+            RouteAttribute::Gateway(_) | RouteAttribute::Via(_) => return None,
+            _ => {}
+        }
+    }
+
+    if oif != Some(target_ifindex) {
+        return None;
+    }
+
+    let addr = dst?;
+    if !is_global_unicast_ipv6(addr) {
+        return None;
+    }
+
+    Some(MatchedWanPrefix {
+        prefix: ipv6_prefix_64(addr),
+        protocol: msg.header.protocol,
+        metric,
+    })
+}
+
+/// Match any IPv6 `/64` `blackhole` or `unreachable` route in `RT_TABLE_MAIN`.
+pub fn match_guard_route(msg: &RouteMessage) -> Option<GuardRoute> {
+    if msg.header.address_family != AddressFamily::Inet6 {
+        return None;
+    }
+    if !is_main_table(msg) {
+        return None;
+    }
+    if msg.header.destination_prefix_length != 64 {
+        return None;
+    }
+
+    let kind = match msg.header.kind {
+        RouteType::BlackHole => GuardRouteType::Blackhole,
+        RouteType::Unreachable => GuardRouteType::Unreachable,
+        _ => return None,
+    };
+
+    let mut dst: Option<Ipv6Addr> = None;
+    let mut metric: Option<u32> = None;
+    for attr in &msg.attributes {
+        match attr {
+            RouteAttribute::Destination(RouteAddress::Inet6(addr)) => dst = Some(*addr),
+            RouteAttribute::Priority(prio) => metric = Some(*prio),
+            _ => {}
+        }
+    }
+
+    let addr = dst?;
+    Some(GuardRoute {
+        prefix: ipv6_prefix_64(addr),
+        kind,
+        proto: u8::from(msg.header.protocol),
+        metric,
+    })
+}
+
+/// Extract all IPv6 gateway (`RTA_GATEWAY`) routes in `RT_TABLE_MAIN` on
+/// `target_ifindex`.
+pub fn extract_interface_gateways(
+    routes: &[RouteMessage],
+    target_ifindex: u32,
+) -> Vec<GatewayInfo> {
+    let mut gateways = Vec::new();
+    for msg in routes {
+        if msg.header.address_family != AddressFamily::Inet6
+            || !is_main_table(msg)
+            || msg.header.kind != RouteType::Unicast
+        {
+            continue;
+        }
+
+        let mut oif: Option<u32> = None;
+        let mut gw: Option<Ipv6Addr> = None;
+        for attr in &msg.attributes {
+            match attr {
+                RouteAttribute::Oif(idx) => oif = Some(*idx),
+                RouteAttribute::Gateway(RouteAddress::Inet6(addr)) => gw = Some(*addr),
+                _ => {}
+            }
+        }
+
+        if oif == Some(target_ifindex) {
+            if let Some(gateway) = gw {
+                let info = GatewayInfo {
+                    gateway,
+                    is_default: msg.header.destination_prefix_length == 0,
+                };
+                if !gateways.contains(&info) {
+                    gateways.push(info);
+                }
+            }
+        }
+    }
+    gateways
+}
+
+/// Return any gateways from `gateways` that fall inside `prefix/64`.
+pub fn conflicting_gateways(prefix: Ipv6Addr, gateways: &[GatewayInfo]) -> Vec<Ipv6Addr> {
+    let mut conflicts = Vec::new();
+    for gw in gateways {
+        if addr_in_prefix_64(gw.gateway, prefix) && !conflicts.contains(&gw.gateway) {
+            conflicts.push(gw.gateway);
+        }
+    }
+    conflicts
+}
+
+/// Compute a hitless reconciliation plan comparing active safe WAN `/64`
+/// prefixes against existing guard routes tagged with `desired_proto`.
+///
+/// Passing `target_ifindex = None` (e.g., interface absent or refused due to
+/// missing `NOARP`/`POINTOPOINT` flags) schedules any existing routes tagged
+/// with `desired_proto` for deletion.
+pub fn compute_reconcile_plan(
+    routes: &[RouteMessage],
+    target_ifindex: Option<u32>,
+    desired_type: GuardRouteType,
+    desired_metric: u32,
+    desired_proto: u8,
+) -> ReconcilePlan {
+    let mut plan = ReconcilePlan::default();
+    let mut desired_prefixes: BTreeSet<Ipv6Addr> = BTreeSet::new();
+
+    if let Some(ifindex) = target_ifindex {
+        let gateways = extract_interface_gateways(routes, ifindex);
+
+        // Deduplicate matched prefixes, keeping the lowest observed kernel/RA
+        // metric per prefix so metric warnings are deterministic.
+        let mut active: BTreeMap<Ipv6Addr, Option<u32>> = BTreeMap::new();
+        for msg in routes {
+            if let Some(matched) = match_wan_prefix_route(msg, ifindex) {
+                active
+                    .entry(matched.prefix)
+                    .and_modify(|existing| {
+                        *existing = match (*existing, matched.metric) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                    })
+                    .or_insert(matched.metric);
+            }
+        }
+
+        for (prefix, ra_metric) in active {
+            let conflicts = conflicting_gateways(prefix, &gateways);
+            if !conflicts.is_empty() {
+                plan.skipped_gateway_conflicts.push((prefix, conflicts));
+                continue;
+            }
+            if let Some(m) = ra_metric {
+                if m <= desired_metric {
+                    plan.metric_warnings.push((prefix, m));
+                }
+            }
+            desired_prefixes.insert(prefix);
+        }
+    }
+
+    let existing_ours: Vec<GuardRoute> = routes
+        .iter()
+        .filter_map(match_guard_route)
+        .filter(|g| g.proto == desired_proto)
+        .collect();
+
+    for prefix in &desired_prefixes {
+        let already_exact = existing_ours.iter().any(|g| {
+            g.prefix == *prefix && g.kind == desired_type && g.metric == Some(desired_metric)
+        });
+        if !already_exact {
+            plan.to_install.push(*prefix);
+        }
+    }
+
+    for guard in existing_ours {
+        let keep = desired_prefixes.contains(&guard.prefix)
+            && guard.kind == desired_type
+            && guard.metric == Some(desired_metric);
+        if !keep {
+            plan.to_delete.push(guard);
+        }
+    }
+
+    plan
+}
+
+/// Format a `RouteProtocol` cleanly for human logs and diagnostics.
+pub fn format_route_protocol(proto: RouteProtocol) -> String {
+    match proto {
+        RouteProtocol::Kernel => "kernel".to_string(),
+        RouteProtocol::Ra => "ra".to_string(),
+        RouteProtocol::Static => "static".to_string(),
+        RouteProtocol::Boot => "boot".to_string(),
+        other => u8::from(other).to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn make_v6_route(
+        dst: Option<(Ipv6Addr, u8)>,
+        kind: RouteType,
+        protocol: RouteProtocol,
+        table: u8,
+        oif: Option<u32>,
+        gateway: Option<Ipv6Addr>,
+        metric: Option<u32>,
+    ) -> RouteMessage {
+        let mut msg = RouteMessage::default();
+        msg.header.address_family = AddressFamily::Inet6;
+        msg.header.kind = kind;
+        msg.header.protocol = protocol;
+        msg.header.table = table;
+        if let Some((addr, plen)) = dst {
+            msg.header.destination_prefix_length = plen;
+            msg.attributes
+                .push(RouteAttribute::Destination(RouteAddress::Inet6(addr)));
+        }
+        if let Some(idx) = oif {
+            msg.attributes.push(RouteAttribute::Oif(idx));
+        }
+        if let Some(gw) = gateway {
+            msg.attributes
+                .push(RouteAttribute::Gateway(RouteAddress::Inet6(gw)));
+        }
+        if let Some(prio) = metric {
+            msg.attributes.push(RouteAttribute::Priority(prio));
+        }
+        msg
+    }
+
+    #[test]
+    fn matches_kernel_and_ra_global_64_routes() {
+        let main = RouteHeader::RT_TABLE_MAIN;
+        let r_kernel = make_v6_route(
+            Some(("2001:db8:4:9c00::".parse().unwrap(), 64)),
+            RouteType::Unicast,
+            RouteProtocol::Kernel,
+            main,
+            Some(10),
+            None,
+            Some(256),
+        );
+        let r_ra = make_v6_route(
+            Some(("3fff:1234:5678:9abc::".parse().unwrap(), 64)),
+            RouteType::Unicast,
+            RouteProtocol::Ra,
+            main,
+            Some(10),
+            None,
+            Some(256),
+        );
+
+        let m1 = match_wan_prefix_route(&r_kernel, 10).unwrap();
+        assert_eq!(m1.prefix, "2001:db8:4:9c00::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(m1.protocol, RouteProtocol::Kernel);
+        assert_eq!(m1.metric, Some(256));
+
+        let m2 = match_wan_prefix_route(&r_ra, 10).unwrap();
+        assert_eq!(
+            m2.prefix,
+            "3fff:1234:5678:9abc::".parse::<Ipv6Addr>().unwrap()
+        );
+        assert_eq!(m2.protocol, RouteProtocol::Ra);
+    }
+
+    #[test]
+    fn ignores_non_matching_routes() {
+        let main = RouteHeader::RT_TABLE_MAIN;
+
+        // Own blackhole & unreachable routes
+        let blackhole = make_v6_route(
+            Some(("2001:db8:4:9c00::".parse().unwrap(), 64)),
+            RouteType::BlackHole,
+            RouteProtocol::Other(201),
+            main,
+            Some(1),
+            None,
+            Some(100),
+        );
+        assert!(match_wan_prefix_route(&blackhole, 10).is_none());
+
+        // Local route
+        let local = make_v6_route(
+            Some(("2001:db8:4:9c00::1".parse().unwrap(), 128)),
+            RouteType::Local,
+            RouteProtocol::Kernel,
+            255,
+            Some(10),
+            None,
+            Some(0),
+        );
+        assert!(match_wan_prefix_route(&local, 10).is_none());
+
+        // Link-local, ULA, multicast, reserved 20::/64 and 300::/64 (not in 2000::/3!)
+        for addr in [
+            "fe80::",
+            "fd00:1234:5678:1::",
+            "fc00::",
+            "ff00::",
+            "20::",
+            "300::",
+        ] {
+            let r = make_v6_route(
+                Some((addr.parse().unwrap(), 64)),
+                RouteType::Unicast,
+                RouteProtocol::Kernel,
+                main,
+                Some(10),
+                None,
+                Some(256),
+            );
+            assert!(
+                match_wan_prefix_route(&r, 10).is_none(),
+                "expected {addr}/64 to be ignored"
+            );
+        }
+
+        // Default route (::/0 via fe80::1)
+        let default_r = make_v6_route(
+            None,
+            RouteType::Unicast,
+            RouteProtocol::Ra,
+            main,
+            Some(10),
+            Some("fe80::1".parse().unwrap()),
+            Some(1024),
+        );
+        assert!(match_wan_prefix_route(&default_r, 10).is_none());
+
+        // Non-/64 prefixes (/48, /56, /128)
+        for plen in [48, 56, 128] {
+            let r = make_v6_route(
+                Some(("2001:db8:abcd::".parse().unwrap(), plen)),
+                RouteType::Unicast,
+                RouteProtocol::Kernel,
+                main,
+                Some(10),
+                None,
+                Some(256),
+            );
+            assert!(match_wan_prefix_route(&r, 10).is_none());
+        }
+
+        // Wrong interface
+        let wrong_oif = make_v6_route(
+            Some(("2001:db8:4:9c00::".parse().unwrap(), 64)),
+            RouteType::Unicast,
+            RouteProtocol::Kernel,
+            main,
+            Some(11),
+            None,
+            Some(256),
+        );
+        assert!(match_wan_prefix_route(&wrong_oif, 10).is_none());
+
+        // Gateway route (via)
+        let via_route = make_v6_route(
+            Some(("2001:db8:5:1::".parse().unwrap(), 64)),
+            RouteType::Unicast,
+            RouteProtocol::Kernel,
+            main,
+            Some(10),
+            Some("fe80::1".parse().unwrap()),
+            Some(256),
+        );
+        assert!(match_wan_prefix_route(&via_route, 10).is_none());
+
+        // Static route
+        let static_route = make_v6_route(
+            Some(("2001:db8:5:2::".parse().unwrap(), 64)),
+            RouteType::Unicast,
+            RouteProtocol::Static,
+            main,
+            Some(10),
+            None,
+            Some(256),
+        );
+        assert!(match_wan_prefix_route(&static_route, 10).is_none());
+
+        // Non-main routing table (policy routing)
+        let mut custom_table = make_v6_route(
+            Some(("2001:db8:4:9c00::".parse().unwrap(), 64)),
+            RouteType::Unicast,
+            RouteProtocol::Kernel,
+            0,
+            Some(10),
+            None,
+            Some(256),
+        );
+        custom_table.attributes.push(RouteAttribute::Table(100));
+        assert!(match_wan_prefix_route(&custom_table, 10).is_none());
+
+        // IPv4 route
+        let mut v4 = RouteMessage::default();
+        v4.header.address_family = AddressFamily::Inet;
+        v4.header.table = main;
+        v4.header.kind = RouteType::Unicast;
+        v4.header.protocol = RouteProtocol::Kernel;
+        v4.header.destination_prefix_length = 24;
+        v4.attributes
+            .push(RouteAttribute::Destination(RouteAddress::Inet(
+                Ipv4Addr::new(192, 0, 2, 0),
+            )));
+        v4.attributes.push(RouteAttribute::Oif(10));
+        assert!(match_wan_prefix_route(&v4, 10).is_none());
+    }
+
+    #[test]
+    fn reconcile_installs_missing_prunes_stale_and_keeps_active() {
+        let main = RouteHeader::RT_TABLE_MAIN;
+        let p_active: Ipv6Addr = "2001:db8:1::".parse().unwrap();
+        let p_new: Ipv6Addr = "2001:db8:2::".parse().unwrap();
+        let p_stale: Ipv6Addr = "2001:db8:99::".parse().unwrap();
+
+        let routes = vec![
+            // Active + already guarded
+            make_v6_route(
+                Some((p_active, 64)),
+                RouteType::Unicast,
+                RouteProtocol::Kernel,
+                main,
+                Some(10),
+                None,
+                Some(256),
+            ),
+            make_v6_route(
+                Some((p_active, 64)),
+                RouteType::BlackHole,
+                RouteProtocol::Other(201),
+                main,
+                Some(1),
+                None,
+                Some(100),
+            ),
+            // New prefix needing guard
+            make_v6_route(
+                Some((p_new, 64)),
+                RouteType::Unicast,
+                RouteProtocol::Ra,
+                main,
+                Some(10),
+                None,
+                Some(256),
+            ),
+            // Stale guard from previous PPPoE session
+            make_v6_route(
+                Some((p_stale, 64)),
+                RouteType::BlackHole,
+                RouteProtocol::Other(201),
+                main,
+                Some(1),
+                None,
+                Some(100),
+            ),
+            // Unrelated static blackhole (must never be deleted!)
+            make_v6_route(
+                Some(("2001:db8:dead::".parse().unwrap(), 64)),
+                RouteType::BlackHole,
+                RouteProtocol::Static,
+                main,
+                Some(1),
+                None,
+                Some(1024),
+            ),
+            // Safe link-local default gateway
+            make_v6_route(
+                None,
+                RouteType::Unicast,
+                RouteProtocol::Ra,
+                main,
+                Some(10),
+                Some("fe80::1".parse().unwrap()),
+                Some(1024),
+            ),
+        ];
+
+        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Blackhole, 100, 201);
+
+        assert_eq!(plan.to_install, vec![p_new]);
+        assert_eq!(plan.to_delete.len(), 1);
+        assert_eq!(plan.to_delete[0].prefix, p_stale);
+        assert!(plan.skipped_gateway_conflicts.is_empty());
+        assert!(plan.metric_warnings.is_empty());
+    }
+
+    #[test]
+    fn reconcile_detects_global_gateway_conflict_and_metric_warning() {
+        let main = RouteHeader::RT_TABLE_MAIN;
+        let p_conflict: Ipv6Addr = "2001:db8:4:9c00::".parse().unwrap();
+        let gw_inside: Ipv6Addr = "2001:db8:4:9c00::1".parse().unwrap();
+        let p_low_metric: Ipv6Addr = "2001:db8:4:9d00::".parse().unwrap();
+
+        let routes = vec![
+            make_v6_route(
+                Some((p_conflict, 64)),
+                RouteType::Unicast,
+                RouteProtocol::Kernel,
+                main,
+                Some(10),
+                None,
+                Some(256),
+            ),
+            make_v6_route(
+                None,
+                RouteType::Unicast,
+                RouteProtocol::Ra,
+                main,
+                Some(10),
+                Some(gw_inside),
+                Some(1024),
+            ),
+            make_v6_route(
+                Some((p_low_metric, 64)),
+                RouteType::Unicast,
+                RouteProtocol::Kernel,
+                main,
+                Some(10),
+                None,
+                Some(100),
+            ),
+        ];
+
+        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Blackhole, 100, 201);
+
+        assert_eq!(plan.to_install, vec![p_low_metric]);
+        assert_eq!(
+            plan.skipped_gateway_conflicts,
+            vec![(p_conflict, vec![gw_inside])]
+        );
+        assert_eq!(plan.metric_warnings, vec![(p_low_metric, 100)]);
+    }
+
+    #[test]
+    fn reconcile_replaces_when_type_or_metric_changes() {
+        let main = RouteHeader::RT_TABLE_MAIN;
+        let p: Ipv6Addr = "2001:db8:1::".parse().unwrap();
+
+        let routes = vec![
+            make_v6_route(
+                Some((p, 64)),
+                RouteType::Unicast,
+                RouteProtocol::Kernel,
+                main,
+                Some(10),
+                None,
+                Some(256),
+            ),
+            // Existing route has old metric 150
+            make_v6_route(
+                Some((p, 64)),
+                RouteType::BlackHole,
+                RouteProtocol::Other(201),
+                main,
+                Some(1),
+                None,
+                Some(150),
+            ),
+        ];
+
+        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Unreachable, 100, 201);
+
+        assert_eq!(plan.to_install, vec![p]);
+        assert_eq!(plan.to_delete.len(), 1);
+        assert_eq!(plan.to_delete[0].metric, Some(150));
+        assert_eq!(plan.to_delete[0].kind, GuardRouteType::Blackhole);
+    }
+
+    #[test]
+    fn link_susceptibility_flags() {
+        let ppp = LinkInfo {
+            index: 10,
+            name: "ppp0".to_string(),
+            flags: LinkFlags::Up | LinkFlags::Pointopoint | LinkFlags::Noarp | LinkFlags::Multicast,
+        };
+        assert!(ppp.is_susceptible());
+
+        let eth = LinkInfo {
+            index: 2,
+            name: "eth0".to_string(),
+            flags: LinkFlags::Up | LinkFlags::Broadcast | LinkFlags::Multicast,
+        };
+        assert!(!eth.is_susceptible());
+
+        let lo = LinkInfo {
+            index: 1,
+            name: "lo".to_string(),
+            flags: LinkFlags::Up | LinkFlags::Loopback | LinkFlags::Noarp,
+        };
+        assert!(!lo.is_susceptible());
+        assert!(lo.is_loopback());
+        assert!(lo.is_up());
+        assert!(lo.format_flags().contains("LOOPBACK"));
+    }
+
+    #[test]
+    fn reconcile_prunes_all_ours_when_interface_absent() {
+        let main = RouteHeader::RT_TABLE_MAIN;
+        let routes = vec![
+            make_v6_route(
+                Some(("2001:db8:4:9c00::".parse().unwrap(), 64)),
+                RouteType::BlackHole,
+                RouteProtocol::Other(201),
+                main,
+                Some(1),
+                None,
+                Some(100),
+            ),
+            make_v6_route(
+                Some(("2001:db8:4:9d00::".parse().unwrap(), 64)),
+                RouteType::BlackHole,
+                RouteProtocol::Static,
+                main,
+                Some(1),
+                None,
+                Some(1024),
+            ),
+        ];
+
+        let plan = compute_reconcile_plan(&routes, None, GuardRouteType::Blackhole, 100, 201);
+        assert!(plan.to_install.is_empty());
+        assert_eq!(plan.to_delete.len(), 1);
+        assert_eq!(plan.to_delete[0].proto, 201);
+    }
+
+    #[test]
+    fn relevant_route_event_filters_interface_and_table() {
+        let main = RouteHeader::RT_TABLE_MAIN;
+        let matching = make_v6_route(
+            Some(("2001:db8:4:9c00::".parse().unwrap(), 64)),
+            RouteType::Unicast,
+            RouteProtocol::Kernel,
+            main,
+            Some(10),
+            None,
+            Some(256),
+        );
+        assert!(is_relevant_route_event(&matching, 10));
+        assert!(!is_relevant_route_event(&matching, 11));
+
+        let blackhole = make_v6_route(
+            Some(("2001:db8:4:9c00::".parse().unwrap(), 64)),
+            RouteType::BlackHole,
+            RouteProtocol::Other(201),
+            main,
+            Some(10),
+            None,
+            Some(100),
+        );
+        assert!(!is_relevant_route_event(&blackhole, 10));
+    }
+}
