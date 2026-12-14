@@ -16,7 +16,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use netlink_packet_route::address::AddressMessage;
 use netlink_packet_route::route::RouteMessage;
+use netlink_packet_route::AddressFamily;
 
 use crate::cli::{parse_args, usage, Action, Config, DiagnoseConfig, FlushConfig, GuardRouteType};
 use crate::diagnose::{render_report, should_use_color};
@@ -184,6 +186,14 @@ fn run_diagnose(cfg: &DiagnoseConfig, protos: &ProtoTable) -> ExitCode {
         }
     };
 
+    let addrs = match client.dump_ipv6_addresses() {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("error: failed to dump IPv6 addresses: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let routes = match client.dump_ipv6_routes() {
         Ok(r) => r,
         Err(err) => {
@@ -192,7 +202,14 @@ fn run_diagnose(cfg: &DiagnoseConfig, protos: &ProtoTable) -> ExitCode {
         }
     };
 
-    let report = render_report(&links, &routes, protos, cfg, should_use_color(cfg.color));
+    let report = render_report(
+        &links,
+        &addrs,
+        &routes,
+        protos,
+        cfg,
+        should_use_color(cfg.color),
+    );
     print!("{report}");
     ExitCode::SUCCESS
 }
@@ -243,6 +260,7 @@ fn classify_monitor_revents(revents: libc::c_short) -> MonitorPollAction {
 /// so reconciliation and retry behavior can be unit-tested without a kernel.
 trait RouteBackend {
     fn dump_links(&mut self) -> io::Result<Vec<LinkInfo>>;
+    fn dump_ipv6_addresses(&mut self) -> io::Result<Vec<AddressMessage>>;
     fn dump_ipv6_routes(&mut self) -> io::Result<Vec<RouteMessage>>;
     fn install_guard_route(
         &mut self,
@@ -264,6 +282,10 @@ trait RouteBackend {
 impl RouteBackend for NetlinkClient {
     fn dump_links(&mut self) -> io::Result<Vec<LinkInfo>> {
         NetlinkClient::dump_links(self)
+    }
+
+    fn dump_ipv6_addresses(&mut self) -> io::Result<Vec<AddressMessage>> {
+        NetlinkClient::dump_ipv6_addresses(self)
     }
 
     fn dump_ipv6_routes(&mut self) -> io::Result<Vec<RouteMessage>> {
@@ -331,9 +353,11 @@ impl<'a> DaemonState<'a> {
             }
         };
 
+        let addrs = client.dump_ipv6_addresses()?;
         let routes = client.dump_ipv6_routes()?;
         let plan = compute_reconcile_plan(
             &routes,
+            &addrs,
             effective_ifindex,
             self.cfg.route_type,
             self.cfg.metric,
@@ -473,6 +497,9 @@ fn event_requires_reconcile(
     match event {
         MonitorEvent::NewLink(link) | MonitorEvent::DelLink(link) => {
             link.name == target_iface || current_ifindex == Some(link.index)
+        }
+        MonitorEvent::NewAddress(addr) | MonitorEvent::DelAddress(addr) => {
+            addr.header.family == AddressFamily::Inet6 && current_ifindex == Some(addr.header.index)
         }
         MonitorEvent::NewRoute(route) => {
             current_ifindex.is_some_and(|idx| is_relevant_route_event(route, idx))
@@ -670,10 +697,10 @@ mod tests {
     use netlink_packet_route::route::{
         RouteAddress, RouteAttribute, RouteHeader, RouteProtocol, RouteType,
     };
-    use netlink_packet_route::AddressFamily;
 
     struct MockBackend {
         links: Vec<LinkInfo>,
+        addrs: Vec<AddressMessage>,
         routes: Vec<RouteMessage>,
         fail_install_for: Option<Ipv6Addr>,
         installed: Vec<(Ipv6Addr, GuardRouteType, u8, u32, bool)>,
@@ -683,6 +710,10 @@ mod tests {
     impl RouteBackend for MockBackend {
         fn dump_links(&mut self) -> io::Result<Vec<LinkInfo>> {
             Ok(self.links.clone())
+        }
+
+        fn dump_ipv6_addresses(&mut self) -> io::Result<Vec<AddressMessage>> {
+            Ok(self.addrs.clone())
         }
 
         fn dump_ipv6_routes(&mut self) -> io::Result<Vec<RouteMessage>> {
@@ -802,6 +833,7 @@ mod tests {
                 name: "ppp0".to_string(),
                 flags: LinkFlags::Up | LinkFlags::Pointopoint | LinkFlags::Noarp,
             }],
+            addrs: Vec::new(),
             routes: vec![
                 mk(p1, RouteType::Unicast, RouteProtocol::Kernel, 10, 256),
                 mk(p2, RouteType::Unicast, RouteProtocol::Kernel, 10, 256),

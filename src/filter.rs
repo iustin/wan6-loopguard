@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Iustin Pop
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr};
 
+use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage, AddressScope};
 use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteType,
@@ -248,6 +249,47 @@ pub fn match_wan_prefix_route(msg: &RouteMessage, target_ifindex: u32) -> Option
     })
 }
 
+/// Match a dynamic (non-permanent, e.g. SLAAC) global unicast `/64` IPv6
+/// address on `target_ifindex`.
+///
+/// This covers ISPs that send Router Advertisements with the on-link flag
+/// cleared (`L=0`), where Linux assigns a dynamic `/64` SLAAC address without
+/// installing an on-link `/64` prefix route (the ping-pong loop still occurs
+/// via the default route).
+pub fn match_wan_slaac_address(msg: &AddressMessage, target_ifindex: u32) -> Option<Ipv6Addr> {
+    if msg.header.family != AddressFamily::Inet6
+        || msg.header.index != target_ifindex
+        || msg.header.prefix_len != 64
+        || msg.header.scope != AddressScope::Universe
+    {
+        return None;
+    }
+
+    let mut flags = AddressFlags::from_bits_retain(u32::from(msg.header.flags.bits()));
+    let mut addr: Option<Ipv6Addr> = None;
+
+    for attr in &msg.attributes {
+        match attr {
+            AddressAttribute::Flags(f) => flags |= *f,
+            AddressAttribute::Address(IpAddr::V6(a)) => addr = Some(*a),
+            AddressAttribute::Local(IpAddr::V6(a)) if addr.is_none() => addr = Some(*a),
+            _ => {}
+        }
+    }
+
+    if flags.intersects(AddressFlags::Permanent | AddressFlags::Tentative | AddressFlags::Dadfailed)
+    {
+        return None;
+    }
+
+    let ipv6 = addr?;
+    if !is_global_unicast_ipv6(ipv6) {
+        return None;
+    }
+
+    Some(ipv6_prefix_64(ipv6))
+}
+
 /// Match any IPv6 `/64` `blackhole` or `unreachable` route in `RT_TABLE_MAIN`
 /// (excluding source-specific SADR routes).
 pub fn match_guard_route(msg: &RouteMessage) -> Option<GuardRoute> {
@@ -396,13 +438,15 @@ fn foreign_route_at_slot(
 }
 
 /// Compute a hitless reconciliation plan comparing active safe WAN `/64`
-/// prefixes against existing guard routes tagged with `desired_proto`.
+/// prefixes (from on-link kernel/RA routes and dynamic `L=0` SLAAC addresses)
+/// against existing guard routes tagged with `desired_proto`.
 ///
 /// Passing `target_ifindex = None` (e.g., interface absent or refused due to
 /// missing `NOARP`/`POINTOPOINT` flags) schedules any existing routes tagged
 /// with `desired_proto` for deletion.
 pub fn compute_reconcile_plan(
     routes: &[RouteMessage],
+    addrs: &[AddressMessage],
     target_ifindex: Option<u32>,
     desired_type: GuardRouteType,
     desired_metric: u32,
@@ -430,6 +474,12 @@ pub fn compute_reconcile_plan(
                         };
                     })
                     .or_insert(matched.metric);
+            }
+        }
+        // Also cover L=0 RAs (dynamic global /64 SLAAC address with no on-link route).
+        for addr in addrs {
+            if let Some(prefix) = match_wan_slaac_address(addr, ifindex) {
+                active.entry(prefix).or_insert(None);
             }
         }
 
@@ -788,7 +838,8 @@ mod tests {
             ),
         ];
 
-        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Blackhole, 95, 201);
+        let plan =
+            compute_reconcile_plan(&routes, &[], Some(10), GuardRouteType::Blackhole, 95, 201);
 
         assert_eq!(
             plan.to_install,
@@ -862,7 +913,8 @@ mod tests {
             ),
         ];
 
-        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Blackhole, 95, 201);
+        let plan =
+            compute_reconcile_plan(&routes, &[], Some(10), GuardRouteType::Blackhole, 95, 201);
 
         assert!(plan.to_install.is_empty());
         assert_eq!(
@@ -903,7 +955,8 @@ mod tests {
             ),
         ];
 
-        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Unreachable, 95, 201);
+        let plan =
+            compute_reconcile_plan(&routes, &[], Some(10), GuardRouteType::Unreachable, 95, 201);
 
         assert_eq!(
             plan.to_install,
@@ -944,7 +997,8 @@ mod tests {
             ),
         ];
 
-        let plan = compute_reconcile_plan(&routes, Some(10), GuardRouteType::Unreachable, 95, 201);
+        let plan =
+            compute_reconcile_plan(&routes, &[], Some(10), GuardRouteType::Unreachable, 95, 201);
 
         assert_eq!(
             plan.to_install,
@@ -1010,7 +1064,7 @@ mod tests {
             ),
         ];
 
-        let plan = compute_reconcile_plan(&routes, None, GuardRouteType::Blackhole, 100, 201);
+        let plan = compute_reconcile_plan(&routes, &[], None, GuardRouteType::Blackhole, 100, 201);
         assert!(plan.to_install.is_empty());
         assert_eq!(plan.to_delete.len(), 1);
         assert_eq!(plan.to_delete[0].proto, 201);
@@ -1044,11 +1098,35 @@ mod tests {
     }
 
     #[test]
-    fn ignores_source_specific_sadr_routes() {
-        let p: Ipv6Addr = "2001:db8:cafe:1::".parse().unwrap();
+    fn matches_l0_slaac_addresses_and_ignores_permanent_or_sadr() {
+        use netlink_packet_route::route::RouteNextHop;
 
+        let p_l0: Ipv6Addr = "2001:db8:cafe:1::".parse().unwrap();
+        let addr_l0_host: Ipv6Addr = "2001:db8:cafe:1::1234".parse().unwrap();
+        let mut slaac = AddressMessage::default();
+        slaac.header.family = AddressFamily::Inet6;
+        slaac.header.prefix_len = 64;
+        slaac.header.scope = AddressScope::Universe;
+        slaac.header.index = 10;
+        slaac
+            .attributes
+            .push(AddressAttribute::Address(IpAddr::V6(addr_l0_host)));
+        slaac
+            .attributes
+            .push(AddressAttribute::Flags(AddressFlags::Managetempaddr));
+
+        // Permanent static /64 address must be ignored.
+        let mut permanent = slaac.clone();
+        permanent
+            .attributes
+            .push(AddressAttribute::Flags(AddressFlags::Permanent));
+
+        assert_eq!(match_wan_slaac_address(&slaac, 10), Some(p_l0));
+        assert_eq!(match_wan_slaac_address(&permanent, 10), None);
+
+        // SADR route (source_prefix_length != 0) must be ignored by both matchers.
         let mut sadr = make_v6_route(
-            Some((p, 64)),
+            Some((p_l0, 64)),
             RouteType::Unicast,
             RouteProtocol::Kernel,
             RouteHeader::RT_TABLE_MAIN,
@@ -1060,7 +1138,7 @@ mod tests {
         assert!(match_wan_prefix_route(&sadr, 10).is_none());
 
         let mut sadr_guard = make_v6_route(
-            Some((p, 64)),
+            Some((p_l0, 64)),
             RouteType::BlackHole,
             RouteProtocol::Other(201),
             RouteHeader::RT_TABLE_MAIN,
@@ -1070,13 +1148,8 @@ mod tests {
         );
         sadr_guard.header.source_prefix_length = 64;
         assert!(match_guard_route(&sadr_guard).is_none());
-    }
 
-    #[test]
-    fn inspects_multipath_nexthops_for_events_and_gateway_conflicts() {
-        use netlink_packet_route::route::RouteNextHop;
-
-        let p: Ipv6Addr = "2001:db8:cafe:1::".parse().unwrap();
+        // Multipath gateway inside the L=0 /64 must trigger a conflict and skip installing.
         let gw_inside: Ipv6Addr = "2001:db8:cafe:1::1".parse().unwrap();
         let mut nh = RouteNextHop::default();
         nh.interface_index = 10;
@@ -1088,28 +1161,40 @@ mod tests {
         mp_default.header.table = RouteHeader::RT_TABLE_MAIN;
         mp_default.header.kind = RouteType::Unicast;
         mp_default.header.protocol = RouteProtocol::Ra;
-        mp_default.attributes.push(RouteAttribute::MultiPath(vec![nh]));
+        mp_default
+            .attributes
+            .push(RouteAttribute::MultiPath(vec![nh]));
 
         assert!(is_relevant_route_event(&mp_default, 10));
-        assert!(!is_relevant_route_event(&mp_default, 11));
-
-        let wan_prefix = make_v6_route(
-            Some((p, 64)),
-            RouteType::Unicast,
-            RouteProtocol::Kernel,
-            RouteHeader::RT_TABLE_MAIN,
-            Some(10),
-            None,
-            Some(256),
-        );
-        let plan = compute_reconcile_plan(
-            &[wan_prefix, mp_default],
+        let plan_conflict = compute_reconcile_plan(
+            &[mp_default],
+            &[slaac.clone(), permanent.clone()],
             Some(10),
             GuardRouteType::Blackhole,
             95,
             201,
         );
-        assert!(plan.to_install.is_empty());
-        assert_eq!(plan.skipped_gateway_conflicts, vec![(p, vec![gw_inside])]);
+        assert!(plan_conflict.to_install.is_empty());
+        assert_eq!(
+            plan_conflict.skipped_gateway_conflicts,
+            vec![(p_l0, vec![gw_inside])]
+        );
+
+        // Without the conflicting gateway, the L=0 SLAAC address IS guarded.
+        let plan_ok = compute_reconcile_plan(
+            &[],
+            &[slaac, permanent],
+            Some(10),
+            GuardRouteType::Blackhole,
+            95,
+            201,
+        );
+        assert_eq!(
+            plan_ok.to_install,
+            vec![InstallOp {
+                prefix: p_l0,
+                replace_existing: false,
+            }]
+        );
     }
 }

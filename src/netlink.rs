@@ -9,6 +9,7 @@ use netlink_packet_core::{
     NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
     NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REPLACE, NLM_F_REQUEST,
 };
+use netlink_packet_route::address::AddressMessage;
 use netlink_packet_route::link::LinkMessage;
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteHeader, RouteMessage, RouteProtocol, RouteScope, RouteType,
@@ -36,6 +37,8 @@ const MAX_DUMP_RETRIES: usize = 3;
 pub enum MonitorEvent {
     NewLink(LinkInfo),
     DelLink(LinkInfo),
+    NewAddress(AddressMessage),
+    DelAddress(AddressMessage),
     NewRoute(RouteMessage),
     DelRoute {
         route: RouteMessage,
@@ -67,7 +70,8 @@ impl MonitorSocket {
         // Request a generous receive buffer to reduce ENOBUFS risk; ignore
         // clamp/permission failures gracefully.
         let _ = sock.set_rx_buf_sz(MONITOR_RCVBUF_BYTES);
-        let groups = (libc::RTMGRP_LINK | libc::RTMGRP_IPV6_ROUTE) as u32;
+        let groups =
+            (libc::RTMGRP_LINK | libc::RTMGRP_IPV6_ROUTE | libc::RTMGRP_IPV6_IFADDR) as u32;
         sock.bind(&SocketAddr::new(0, groups))?;
         sock.set_non_blocking(true)?;
         Ok(Self { sock })
@@ -186,6 +190,31 @@ impl NetlinkClient {
         Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "RTM_GETLINK dump interrupted (NLM_F_DUMP_INTR) after retries",
+        ))
+    }
+
+    /// Dump all IPv6 interface addresses via `RTM_GETADDR`.
+    pub fn dump_ipv6_addresses(&mut self) -> io::Result<Vec<AddressMessage>> {
+        for _ in 0..MAX_DUMP_RETRIES {
+            let mut msg = AddressMessage::default();
+            msg.header.family = AddressFamily::Inet6;
+            let outcome = self.send_dump(RouteNetlinkMessage::GetAddress(msg), false)?;
+            if outcome.interrupted {
+                continue;
+            }
+            let addrs = outcome
+                .messages
+                .into_iter()
+                .filter_map(|p| match p {
+                    RouteNetlinkMessage::NewAddress(addr) => Some(addr),
+                    _ => None,
+                })
+                .collect();
+            return Ok(addrs);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "RTM_GETADDR dump interrupted (NLM_F_DUMP_INTR) after retries",
         ))
     }
 
@@ -571,6 +600,12 @@ fn parse_monitor_datagram(data: &[u8], out: &mut Vec<MonitorEvent>) -> bool {
                     if let Some(info) = LinkInfo::from_link_message(&link) {
                         out.push(MonitorEvent::DelLink(info));
                     }
+                }
+                RouteNetlinkMessage::NewAddress(addr) => {
+                    out.push(MonitorEvent::NewAddress(addr));
+                }
+                RouteNetlinkMessage::DelAddress(addr) => {
+                    out.push(MonitorEvent::DelAddress(addr));
                 }
                 RouteNetlinkMessage::NewRoute(route) => {
                     out.push(MonitorEvent::NewRoute(route));

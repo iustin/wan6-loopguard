@@ -7,12 +7,14 @@ use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
 use std::net::Ipv6Addr;
 
+use netlink_packet_route::address::AddressMessage;
 use netlink_packet_route::route::RouteMessage;
 
 use crate::cli::{ColorMode, DiagnoseConfig};
 use crate::filter::{
     conflicting_gateways, extract_interface_gateways, format_route_protocol, is_link_local_ipv6,
-    match_guard_route, match_wan_prefix_route, GuardRoute, LinkInfo, MatchedWanPrefix,
+    match_guard_route, match_wan_prefix_route, match_wan_slaac_address, GuardRoute, LinkInfo,
+    MatchedWanPrefix,
 };
 use crate::rt_protos::ProtoTable;
 
@@ -71,6 +73,7 @@ impl Palette {
 /// gateway safety, active guard routes, and `rt_protos` mapping.
 pub fn render_report(
     links: &[LinkInfo],
+    addrs: &[AddressMessage],
     routes: &[RouteMessage],
     protos: &ProtoTable,
     cfg: &DiagnoseConfig,
@@ -157,21 +160,31 @@ pub fn render_report(
 
         let gateways = extract_interface_gateways(routes, link.index);
 
-        // Collect matched kernel/RA global /64 prefixes on this link.
-        let mut prefixes: BTreeMap<Ipv6Addr, MatchedWanPrefix> = BTreeMap::new();
+        // Collect matched kernel/RA global /64 prefixes (both on-link routes
+        // and L=0 dynamic SLAAC addresses).
+        let mut prefixes: BTreeMap<Ipv6Addr, Option<MatchedWanPrefix>> = BTreeMap::new();
         for msg in routes {
             if let Some(matched) = match_wan_prefix_route(msg, link.index) {
                 prefixes
                     .entry(matched.prefix)
                     .and_modify(|existing| {
-                        existing.metric = match (existing.metric, matched.metric) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) => Some(a),
-                            (None, Some(b)) => Some(b),
-                            (None, None) => None,
-                        };
+                        if let Some(ref mut cur) = existing {
+                            cur.metric = match (cur.metric, matched.metric) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            };
+                        } else {
+                            *existing = Some(matched.clone());
+                        }
                     })
-                    .or_insert(matched);
+                    .or_insert(Some(matched));
+            }
+        }
+        for addr in addrs {
+            if let Some(prefix) = match_wan_slaac_address(addr, link.index) {
+                prefixes.entry(prefix).or_insert(None);
             }
         }
 
@@ -180,29 +193,31 @@ pub fn render_report(
                 let _ = writeln!(
                     out,
                     "    {}",
-                    p.dim("no kernel/RA global /64 prefix currently present")
+                    p.dim("no kernel/RA global /64 prefix or SLAAC address currently present")
                 );
             }
             continue;
         }
 
-        for matched in prefixes.values() {
-            let metric_desc = matched
-                .metric
-                .map(|m| format!("metric {m}"))
-                .unwrap_or_else(|| "metric ?".to_string());
-            let _ = writeln!(
-                out,
-                "    prefix   {}/64  {}",
-                matched.prefix,
-                p.dim(&format!(
-                    "(proto {}, {metric_desc})",
-                    format_route_protocol(matched.protocol)
-                ))
-            );
+        for (&prefix, maybe_route) in &prefixes {
+            let ra_metric = maybe_route.as_ref().and_then(|m| m.metric);
+            let source_desc = match maybe_route {
+                Some(matched) => {
+                    let metric_desc = matched
+                        .metric
+                        .map(|m| format!("metric {m}"))
+                        .unwrap_or_else(|| "metric ?".to_string());
+                    format!(
+                        "(proto {}, {metric_desc})",
+                        format_route_protocol(matched.protocol)
+                    )
+                }
+                None => "(SLAAC address, L=0 / off-link)".to_string(),
+            };
+            let _ = writeln!(out, "    prefix   {prefix}/64  {}", p.dim(&source_desc));
 
             // Gateway safety line
-            let conflicts = conflicting_gateways(matched.prefix, &gateways);
+            let conflicts = conflicting_gateways(prefix, &gateways);
             if !conflicts.is_empty() {
                 let conflict_list = conflicts
                     .iter()
@@ -240,10 +255,8 @@ pub fn render_report(
             }
 
             // Guard route status line (consider any blackhole/unreachable guard on this /64)
-            let matching_guards: Vec<&GuardRoute> = guards
-                .iter()
-                .filter(|g| g.prefix == matched.prefix)
-                .collect();
+            let matching_guards: Vec<&GuardRoute> =
+                guards.iter().filter(|g| g.prefix == prefix).collect();
 
             if matching_guards.is_empty() {
                 if link.is_susceptible() {
@@ -262,7 +275,7 @@ pub fn render_report(
             } else {
                 for g in matching_guards {
                     let proto_label = protos.format_proto(g.proto);
-                    match (g.metric, matched.metric) {
+                    match (g.metric, ra_metric) {
                         (Some(gm), Some(rm)) if gm < rm => {
                             let _ = writeln!(
                                 out,
@@ -283,6 +296,15 @@ pub fn render_report(
                                 ))
                             );
                         }
+                        (Some(gm), None) if maybe_route.is_none() => {
+                            let _ = writeln!(
+                                out,
+                                "    guard    {}  {} {}",
+                                g.kind,
+                                p.green("PROTECTED"),
+                                p.dim(&format!("(proto {proto_label}, metric {gm})"))
+                            );
+                        }
                         _ => {
                             let m_str = g
                                 .metric
@@ -292,7 +314,7 @@ pub fn render_report(
                                 out,
                                 "    guard    {}  {} {}",
                                 g.kind,
-                                p.green("PROTECTED"),
+                                p.yellow("GUARD PRESENT (unknown metric)"),
                                 p.dim(&format!("(proto {proto_label}, {m_str})"))
                             );
                         }
@@ -445,7 +467,7 @@ mod tests {
             color: ColorMode::Never,
         };
 
-        let plain = render_report(&links, &routes, &protos, &cfg, false);
+        let plain = render_report(&links, &[], &routes, &protos, &cfg, false);
         assert!(!plain.contains('\x1b'));
         assert!(!plain.contains("  lo "));
         assert!(plain.contains("eth0"));
@@ -459,7 +481,7 @@ mod tests {
         assert!(plain.contains("ppp2"));
         assert!(plain.contains("METRIC TOO HIGH"));
 
-        let colored = render_report(&links, &routes, &protos, &cfg, true);
+        let colored = render_report(&links, &[], &routes, &protos, &cfg, true);
         assert!(colored.contains("\x1b[1;32mPROTECTED\x1b[0m"));
         assert!(colored.contains("\x1b[1;31mUNPROTECTED"));
     }
@@ -474,7 +496,7 @@ mod tests {
             proto: 201,
             color: ColorMode::Never,
         };
-        let out = render_report(&[], &[], &protos, &cfg, false);
+        let out = render_report(&[], &[], &[], &protos, &cfg, false);
         assert!(out.contains("proto 201 -> wan6-loopguard (mapped)"));
         assert!(out.contains("ppp9  NOT FOUND"));
     }
