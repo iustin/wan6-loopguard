@@ -7,13 +7,22 @@ Advertisements (SLAAC) fully in charge of your WAN interface.
 
 ## Why This Exists
 
-Many ISPs delivering IPv6 over PPPoE assign a dynamic global `/64` to the
-router's `ppp0` interface via Router Advertisements (`proto kernel` /
-`proto ra`), in addition to a routed LAN prefix (`/48` or `/56`).
+In a few words, because I was annoyed by getting a storm of `router IN=ppp0
+OUT=ppp0` messages from the kernel, every time a scanner would hit the range
+that the provider assigns to my PPPoE link. In more words, and more precisely,
+read on.
 
-On Linux, this triggers the point-to-point **ping-pong routing loop**
-described in [RFC 6164 Section 5.1](https://datatracker.ietf.org/doc/html/rfc6164#section-5.1)
-(tracked in OpenWrt as CVE-2021-22161):
+Many ISPs delivering IPv6 over PPPoE assign a dynamic global `/64` to the
+router's `ppp0` interface via Router Advertisements (`proto kernel` / `proto
+ra`), in addition to a routed LAN prefix (`/48` or `/56`). While a dedicated,
+routed LAN prefix is usually known in advance, this dynamic `/64` cannot be
+assumed, so statically adding a blackhole/unreachable route is not commonly
+done.
+
+And without a blackhole/unreachable route, on Linux, this triggers the
+point-to-point **ping-pong routing loop** described in [RFC 6164 Section
+5.1](https://datatracker.ietf.org/doc/html/rfc6164#section-5.1) (tracked in
+OpenWrt as CVE-2021-22161):
 
 1. The ISP routes the entire WAN `/64` down your PPPoE tunnel.
 2. Linux binds only your router's own `/128` in the `local` routing table,
@@ -32,11 +41,11 @@ described in [RFC 6164 Section 5.1](https://datatracker.ietf.org/doc/html/rfc616
 Nov 26 13:23:14 router kernel: firewall IN=ppp0 OUT=ppp0 MAC= SRC=2001:db8:ffff:1dd5:46b5:d8f5:22da:2159 DST=2001:db8:4:9c00:28fd:445f:8a01:05ba LEN=64 TC=0 HOPLIMIT=46 FLOWLBL=0 PROTO=ICMPv6 TYPE=128 CODE=0 ID=33294 SEQ=1
 ```
 
-`wan6-loopguard` watches `RTNETLINK` for kernel/RA global unicast `/64`
-routes on your WAN interface and maintains a lower-metric `blackhole` (or
-`unreachable`) route for each prefix, tagged with a dedicated route
-protocol ID (default `201`, `wan6-loopguard`). Your router's own `/128`
-stays reachable because Linux always evaluates the `local` routing table
+Thus, the rationale for this program: `wan6-loopguard` watches `RTNETLINK` for
+kernel/RA global unicast `/64` routes on your WAN interface and maintains a
+lower-metric `blackhole` (or `unreachable`) route for each prefix, tagged with a
+dedicated route protocol ID (default `201`, `wan6-loopguard`). Your router's own
+`/128` stays reachable because Linux always evaluates the `local` routing table
 (priority `0`) before `main` (priority `32766`).
 
 ### Why Not `accept_ra=0`, `odhcp6c`, or a Blanket Firewall Rule?
@@ -46,9 +55,8 @@ stays reachable because Linux always evaluates the `local` routing table
   connectivity is completely unaffected.
 - **No userspace RA/DHCPv6 rewrite:** You do not need to disable kernel RA
   and replace it with a full userspace client like `odhcp6c`.
-- **Does not mask real misconfigurations:** A blanket `IN=ppp0 OUT=ppp0
-  DROP` firewall rule would silently hide genuine forwarding mistakes
-  elsewhere.
+- **Does not mask real misconfigurations:** A blanket `IN=ppp0 OUT=ppp0 DROP`
+  firewall rule would silently hide genuine forwarding mistakes elsewhere.
 
 For a deeper look at how `wan6-loopguard` works internally (including the
 two-socket Netlink design and why it is written in Rust rather than POSIX
@@ -107,11 +115,21 @@ Other handy `Makefile` targets: `make test` (unit tests), `make check`
 integration tests inside an unprivileged `unshare -rn` network namespace),
 and `sudo make install` (supports `PREFIX` and `DESTDIR`).
 
+### Protocol selection
+
+It is important that the protocol under which routes are installed is unique on
+the machine, otherwise it is not possible to differentiate the routes that
+`wan6-loopguard` installs from other routes. Further, if you have multiple
+upstream links, see below under [Operational Notes](#operational-notes).
+
 ### Dry-Run Test
 
 ```bash
 ./target/release/wan6-loopguard -i ppp0 --dry-run
 ```
+
+If you want to see more details in dry-run mode, add `--verbose`, and this will
+log interface transitions, reconcile differences, etc.
 
 ### Install Binary, `iproute2` Protocol Name, and `systemd` Unit
 
@@ -135,27 +153,27 @@ sudo systemctl enable --now wan6-loopguard@ppp0.service
 ```bash
 wan6-loopguard --diagnose
 ip -6 route show proto wan6-loopguard
-ip -6 route get 2001:db8:4:9c00::dead:beef   # should resolve to blackhole (or unreachable)
+ip -6 route get 2001:db8:4:9c00::dead:beef   # expected: "Invalid argument" (blackhole) or "Network is unreachable" (unreachable)
 ip -6 route get <your-router-wan-ipv6>       # should still resolve to local
 ping -6 -c 3 2606:4700:4700::1111
 ```
 
 ## CLI Options
 
-| Flag | Default | Description |
-|---|---|---|
-| `-i, --interface <iface>` | `ppp0` | Point-to-point / `NOARP` WAN interface to watch. |
-| `-t, --type <type>` | `blackhole` | `blackhole` (silent drop) or `unreachable` (ICMPv6 error per RFC 6164). |
-| `-m, --metric <num>` | `95` | Route metric (`>= 1`); must be lower than the kernel RA `/64` metric (typically `256`, or `100` under NetworkManager). |
-| `-p, --proto <id\|name>` | `201` | Dedicated `iproute2` protocol ID or name. Reserved kernel and routing-daemon protocols (`kernel`, `static`, `ra`, `dhcp`, `bird`, `bgp`, etc.) are rejected. |
-| `-n, --dry-run` | off | Log intended route operations without modifying the routing table. |
-| `-f, --force` | off | Allow running on interfaces lacking `IFF_NOARP` and `IFF_POINTOPOINT`. |
-| `-v, --verbose` | off | Log watched-interface transitions (`appeared`/`disappeared`/`recreated`/flag changes) and no-op reconciliations. |
-| `--diagnose` | off | Print read-only diagnostic status for links and `/64` prefixes and exit. |
-| `--flush` | off | Remove `/64` `blackhole`/`unreachable` guard routes in `main` tagged with `--proto` and exit (used by `systemd` `ExecStopPost`). |
-| `--color <mode>` | `auto` | Color mode for `--diagnose`: `auto` (TTY; honors `NO_COLOR` and `CLICOLOR_FORCE`), `always`, or `never`. |
-| `-h, --help` | — | Print usage and exit. |
-| `-V, --version` | — | Print version and exit. |
+| Flag                      | Default     | Description                                                                                                                                                  |
+| ------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `-i, --interface <iface>` | `ppp0`      | Point-to-point / `NOARP` WAN interface to watch.                                                                                                             |
+| `-t, --type <type>`       | `blackhole` | `blackhole` (silent drop) or `unreachable` (ICMPv6 error per RFC 6164).                                                                                      |
+| `-m, --metric <num>`      | `95`        | Route metric (`>= 1`); must be lower than the kernel RA `/64` metric (typically `256`, or `100` under NetworkManager).                                       |
+| `-p, --proto <id\|name>`  | `201`       | Dedicated `iproute2` protocol ID or name. Reserved kernel and routing-daemon protocols (`kernel`, `static`, `ra`, `dhcp`, `bird`, `bgp`, etc.) are rejected. |
+| `-n, --dry-run`           | off         | Log intended route operations without modifying the routing table.                                                                                           |
+| `-f, --force`             | off         | Allow running on interfaces lacking `IFF_NOARP` and `IFF_POINTOPOINT`.                                                                                       |
+| `-v, --verbose`           | off         | Log watched-interface transitions (`appeared`/`disappeared`/`recreated`/flag changes) and no-op reconciliations.                                             |
+| `--diagnose`              | off         | Print read-only diagnostic status for links and `/64` prefixes and exit.                                                                                     |
+| `--flush`                 | off         | Remove `/64` `blackhole`/`unreachable` guard routes in `main` tagged with `--proto` and exit (used by `systemd` `ExecStopPost`).                             |
+| `--color <mode>`          | `auto`      | Color mode for `--diagnose`: `auto` (TTY; honors `NO_COLOR` and `CLICOLOR_FORCE`), `always`, or `never`.                                                     |
+| `-h, --help`              | —           | Print usage and exit.                                                                                                                                        |
+| `-V, --version`           | —           | Print version and exit.                                                                                                                                      |
 
 ## Operational Notes
 
@@ -164,10 +182,12 @@ ping -6 -c 3 2606:4700:4700::1111
   complies strictly with RFC 6164 Section 5.1 by returning ICMPv6
   Destination Unreachable (rate-limited by the kernel). Override via
   `systemctl edit wan6-loopguard@ppp0`:
+
   ```ini
   [Service]
   Environment=TYPE=unreachable
   ```
+
 - **Multi-WAN routers:** If you run multiple template instances (e.g.,
   `wan6-loopguard@ppp0` and `wan6-loopguard@ppp1`), you **must** assign a
   distinct `PROTO` per instance via `systemctl edit` (for example `201`
@@ -181,6 +201,7 @@ ping -6 -c 3 2606:4700:4700::1111
   allocation (such as a `/48` or `/56`) to your router, add a high-metric
   static blackhole route so unassigned LAN subnets do not loop back out
   your default route either:
+
   ```bash
   ip -6 route add blackhole 2001:db8:abcd::/48 metric 1024
   ```

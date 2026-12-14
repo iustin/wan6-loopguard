@@ -21,8 +21,8 @@ via kernel SLAAC/RA:
 
 - The router's own `/128` address is placed in table **`local`**
   (priority `0`).
-- The on-link prefix route `2001:db8:4:9c00::/64 dev ppp0 proto kernel
-  metric 256` is placed in table **`main`** (priority `32766`).
+- The on-link prefix route `2001:db8:4:9c00::/64 dev ppp0 proto kernel metric 256`
+  is placed in table **`main`** (priority `32766`).
 
 `wan6-loopguard` installs a companion route in **`main`**:
 
@@ -31,9 +31,10 @@ blackhole 2001:db8:4:9c00::/64 dev lo proto wan6-loopguard metric 95
 ```
 
 Because `local` is always consulted first:
+
 - Traffic destined for the router's own `/128` hits `local` and is
   delivered locally as usual.
-- Traffic destined for any *other* address inside `2001:db8:4:9c00::/64`
+- Traffic destined for any _other_ address inside `2001:db8:4:9c00::/64`
   misses `local`, enters `main`, and matches the `metric 95`
   `blackhole`/`unreachable` route before the `metric 256` `dev ppp0` route
   —breaking the RFC 6164 Section 5.1 ping-pong loop before the packet can
@@ -49,19 +50,20 @@ already handle this internally. The real target audience is **handcrafted
 plain-Linux routers** (Debian, Ubuntu, Fedora, Arch, etc.) running `pppd` +
 kernel RA + `systemd`.
 
-| Criterion | POSIX `sh` + `ip -6` | Python 3 + `ip -6` | Synchronous Rust + `RTNETLINK` |
-|---|---|---|---|
-| **Event parsing** | Fragile text scraping (`Deleted`, `table`, `via`, `dev` position, `20::/64` vs `2000::/3`). | JSON (`ip -j`) works for seeding; live `ip monitor` still scrapes text across older `iproute2`. | Typed Linux `RTNETLINK` binary ABI (`RouteMessage`, `RouteAttribute`, `Ipv6Addr`)—immune to CLI output changes. |
-| **Signal & child lifecycle** | `ip monitor \| while read` hangs on `SIGTERM` or orphans `ip` without awkward FIFO/PID plumbing; no `pipefail`. | Clean `signal` + `subprocess.Popen` reaping. | Single-threaded `poll()` + `signalfd`; zero child processes, instant `SIGTERM` cleanup. |
-| **Startup race & `ENOBUFS`** | Hard to monitor before seeding; cannot easily detect Netlink overflow. | Can spawn `ip monitor` before seeding; still relies on child process for overflow handling. | Monitor socket bound *before* initial dump; explicit `ENOBUFS` detection triggers immediate resync. |
-| **Runtime footprint** | ~1–2 MB RAM, zero extra deps. | ~15–20 MB resident interpreter; sensitive to Python upgrades if using third-party packages. | ~1–2 MB RAM, single self-contained native binary, zero async runtime (`tokio` not used). |
-| **Packaging / Auditability** | Easy to read, harder to get edge cases right. | Very readable; stdlib-only option available. | Small crate tree (`libc` + `netlink-sys` + `netlink-packet-{core,route}`), all packaged in Debian 13 (`trixie`). |
+| Criterion                    | POSIX `sh` + `ip -6`                                                                                            | Python 3 + `ip -6`                                                                              | Synchronous Rust + `RTNETLINK`                                                                                               |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| **Event parsing**            | Fragile text scraping (`Deleted`, `table`, `via`, `dev` position, `20::/64` vs `2000::/3`).                     | JSON (`ip -j`) works for seeding; live `ip monitor` still scrapes text across older `iproute2`. | Typed Linux `RTNETLINK` binary ABI (`RouteMessage`, `RouteAttribute`, `Ipv6Addr`)—immune to CLI output changes.              |
+| **Signal & child lifecycle** | `ip monitor \| while read` hangs on `SIGTERM` or orphans `ip` without awkward FIFO/PID plumbing; no `pipefail`. | Clean `signal` + `subprocess.Popen` reaping.                                                    | Single-threaded `poll()` + `signalfd`; zero child processes, instant `SIGTERM` cleanup.                                      |
+| **Startup race & `ENOBUFS`** | Hard to monitor before seeding; cannot easily detect Netlink overflow.                                          | Can spawn `ip monitor` before seeding; still relies on child process for overflow handling.     | Monitor socket bound _before_ initial dump; explicit `ENOBUFS` detection triggers immediate resync.                          |
+| **Runtime footprint**        | ~1–2 MB RAM, zero extra deps.                                                                                   | ~15–20 MB resident interpreter; sensitive to Python upgrades if using third-party packages.     | ~3 MB RAM, single self-contained native binary, zero async runtime (`tokio` not used).                                       |
+| **Packaging**                | No-op, any Linux machine, even busybox-only.                                                                    | Needs only Python, trivial on most machines, and a stdlib-only implementation is possible.      | Small crate tree (`libc` + `netlink-sys` + `netlink-packet-{core,route}` + `gumdrop`), all packaged in Debian 13 (`trixie`). |
+| **Auditability**             | Easy to read, harder to get edge cases right.                                                                   | Very readable.                                                                                  | Not easily auditable, compensated by the option of running locked-down via systemd.                                          |
 
-Choosing **synchronous** Rust (`netlink-sys` + `netlink-packet-route`
-without `tokio`) keeps the dependency graph tiny (17 crates total, ~500 KB
-stripped binary) while giving compile-time safety on code paths—like PPPoE
-reconnects and ISP prefix renumbering—that may only execute weeks after
-deployment.
+Choosing **synchronous** Rust (`netlink-sys` + `netlink-packet-route` without
+`tokio`) keeps the dependency graph tiny (20 crates total, ~1.2 MB stripped
+binary on amd64, ~970 KB on arm64) while giving compile-time safety on code
+paths—like PPPoE reconnects and ISP prefix renumbering—that may only execute
+weeks after deployment.
 
 ---
 
@@ -71,27 +73,26 @@ A Linux `NETLINK_ROUTE` socket (`AF_NETLINK`, `SOCK_DGRAM`) is a single
 datagram receive queue between userspace and the kernel, used in two
 distinct patterns:
 
-1. **Synchronous Request / Response (RPC):** Userspace sends a request with
-   a sequence number (`seq`), such as `RTM_GETROUTE` (multi-part dump
-   ending in `NLMSG_DONE`) or `RTM_NEWROUTE`/`RTM_DELROUTE` with
-   `NLM_F_ACK` (kernel replies with `NLMSG_ERROR` carrying `0` for success
-   or a negative `errno`).
-2. **Asynchronous Multicast Notifications (pub/sub):** When bound to
-   multicast groups (`RTMGRP_LINK | RTMGRP_IPV6_ROUTE`), the kernel pushes
-   unsolicited notifications (`seq = 0`) into the socket whenever *any*
-   link or IPv6 route changes—including changes made by `wan6-loopguard`
-   itself.
+1. **Synchronous Request / Response (RPC):** Userspace sends a request with a
+   sequence number (`seq`), such as `RTM_GETROUTE` (multi-part dump ending in
+   `NLMSG_DONE`) or `RTM_NEWROUTE`/`RTM_DELROUTE` with `NLM_F_ACK` (kernel
+   replies with `NLMSG_ERROR` carrying `0` for success or a negative `errno`).
+2. **Asynchronous Multicast Notifications (pub/sub):** When bound to multicast
+   groups (`RTMGRP_LINK | RTMGRP_IPV6_ROUTE | RTMGRP_IPV6_IFADDR`), the kernel
+   pushes unsolicited notifications (`seq = 0`) into the socket whenever _any_
+   link, IPv6 address, or IPv6 route changes—including changes made by
+   `wan6-loopguard` itself.
 
 Sharing one socket for both jobs causes two classic Netlink bugs:
-- **Interleaved messages:** Unsolicited multicast notifications can arrive
-  in the middle of a multi-part `RTM_GETROUTE` dump or before an
-  `NLMSG_ERROR` ACK, forcing every request helper to queue and replay
-  unrelated events.
+
+- **Interleaved messages:** Unsolicited multicast notifications can arrive in
+  the middle of a multi-part `RTM_GETROUTE` dump or before an `NLMSG_ERROR` ACK,
+  forcing every request helper to queue and replay unrelated events.
 - **Overflow spillover:** A burst of multicast events can fill the receive
   buffer (`ENOBUFS`) and interfere with control operations like route
   replacement or shutdown cleanup.
 
-`wan6-loopguard` avoids both cleanly by separating the two roles:
+`wan6-loopguard` avoids both by separating the two roles:
 
 1. **`monitor_sock`** (`src/netlink.rs`): Non-blocking `NETLINK_ROUTE`
    socket bound to `RTMGRP_LINK | RTMGRP_IPV6_ROUTE | RTMGRP_IPV6_IFADDR`
