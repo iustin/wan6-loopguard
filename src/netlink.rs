@@ -29,6 +29,10 @@ const RECV_BUF_SIZE: usize = 64 * 1024;
 /// Preferred kernel socket receive buffer for the multicast monitor socket.
 const MONITOR_RCVBUF_BYTES: libc::c_int = 1024 * 1024;
 
+/// Receive timeout on the synchronous command socket so a wedged kernel read
+/// cannot indefinitely ignore SIGTERM (since signals are masked via signalfd).
+const CMD_RECV_TIMEOUT_SECS: libc::time_t = 5;
+
 /// Maximum retries when the kernel sets `NLM_F_DUMP_INTR` during a route/link dump.
 const MAX_DUMP_RETRIES: usize = 3;
 
@@ -67,9 +71,11 @@ pub struct MonitorSocket {
 impl MonitorSocket {
     fn open() -> io::Result<Self> {
         let mut sock = Socket::new(NETLINK_ROUTE)?;
-        // Request a generous receive buffer to reduce ENOBUFS risk; ignore
-        // clamp/permission failures gracefully.
-        let _ = sock.set_rx_buf_sz(MONITOR_RCVBUF_BYTES);
+        // Try SO_RCVBUFFORCE first (works with CAP_NET_ADMIN to bypass
+        // net.core.rmem_max), falling back to SO_RCVBUF when unprivileged.
+        if set_rx_buf_force(sock.as_raw_fd(), MONITOR_RCVBUF_BYTES).is_err() {
+            let _ = sock.set_rx_buf_sz(MONITOR_RCVBUF_BYTES);
+        }
         let groups =
             (libc::RTMGRP_LINK | libc::RTMGRP_IPV6_ROUTE | libc::RTMGRP_IPV6_IFADDR) as u32;
         sock.bind(&SocketAddr::new(0, groups))?;
@@ -139,6 +145,7 @@ impl NetlinkClient {
         let mut sock = Socket::new(NETLINK_ROUTE)?;
         let addr = sock.bind_auto()?;
         let _ = sock.set_ext_ack(true);
+        let _ = set_recv_timeout(sock.as_raw_fd(), CMD_RECV_TIMEOUT_SECS);
         Ok(Self {
             sock,
             port_id: addr.port_number(),
@@ -544,6 +551,44 @@ fn recv_full_datagram(sock: &Socket, buf: &mut Vec<u8>) -> io::Result<usize> {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
+    }
+}
+
+fn set_rx_buf_force(fd: RawFd, bytes: libc::c_int) -> io::Result<()> {
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUFFORCE,
+            &bytes as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn set_recv_timeout(fd: RawFd, secs: libc::time_t) -> io::Result<()> {
+    let tv = libc::timeval {
+        tv_sec: secs,
+        tv_usec: 0,
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &tv as *const libc::timeval as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
