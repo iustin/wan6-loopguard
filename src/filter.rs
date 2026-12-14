@@ -179,7 +179,8 @@ pub fn is_main_table(msg: &RouteMessage) -> bool {
 }
 
 /// Returns `true` if a `RouteMessage` event could affect reconciliation for
-/// `target_ifindex` (an IPv6 `main`-table unicast route on that interface).
+/// `target_ifindex` (an IPv6 `main`-table unicast route referencing that
+/// interface via `RTA_OIF` or `RTA_MULTIPATH`).
 pub fn is_relevant_route_event(msg: &RouteMessage, target_ifindex: u32) -> bool {
     if msg.header.address_family != AddressFamily::Inet6
         || !is_main_table(msg)
@@ -188,9 +189,11 @@ pub fn is_relevant_route_event(msg: &RouteMessage, target_ifindex: u32) -> bool 
         return false;
     }
 
-    msg.attributes
-        .iter()
-        .any(|attr| matches!(attr, RouteAttribute::Oif(oif) if *oif == target_ifindex))
+    msg.attributes.iter().any(|attr| match attr {
+        RouteAttribute::Oif(oif) => *oif == target_ifindex,
+        RouteAttribute::MultiPath(nhs) => nhs.iter().any(|nh| nh.interface_index == target_ifindex),
+        _ => false,
+    })
 }
 
 /// Match an on-link kernel/RA global unicast `/64` route on `target_ifindex`
@@ -283,8 +286,8 @@ pub fn match_guard_route(msg: &RouteMessage) -> Option<GuardRoute> {
     })
 }
 
-/// Extract all IPv6 gateway (`RTA_GATEWAY`) routes in `RT_TABLE_MAIN` on
-/// `target_ifindex`.
+/// Extract all IPv6 gateway (`RTA_GATEWAY`, including `RTA_MULTIPATH`
+/// nexthops) routes in `RT_TABLE_MAIN` on `target_ifindex`.
 pub fn extract_interface_gateways(
     routes: &[RouteMessage],
     target_ifindex: u32,
@@ -298,12 +301,32 @@ pub fn extract_interface_gateways(
             continue;
         }
 
+        let is_default = msg.header.destination_prefix_length == 0;
         let mut oif: Option<u32> = None;
         let mut gw: Option<Ipv6Addr> = None;
+
         for attr in &msg.attributes {
             match attr {
                 RouteAttribute::Oif(idx) => oif = Some(*idx),
                 RouteAttribute::Gateway(RouteAddress::Inet6(addr)) => gw = Some(*addr),
+                RouteAttribute::MultiPath(nhs) => {
+                    for nh in nhs {
+                        if nh.interface_index != target_ifindex {
+                            continue;
+                        }
+                        for nh_attr in &nh.attributes {
+                            if let RouteAttribute::Gateway(RouteAddress::Inet6(addr)) = nh_attr {
+                                let info = GatewayInfo {
+                                    gateway: *addr,
+                                    is_default,
+                                };
+                                if !gateways.contains(&info) {
+                                    gateways.push(info);
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -312,7 +335,7 @@ pub fn extract_interface_gateways(
             if let Some(gateway) = gw {
                 let info = GatewayInfo {
                     gateway,
-                    is_default: msg.header.destination_prefix_length == 0,
+                    is_default,
                 };
                 if !gateways.contains(&info) {
                     gateways.push(info);
@@ -1047,5 +1070,46 @@ mod tests {
         );
         sadr_guard.header.source_prefix_length = 64;
         assert!(match_guard_route(&sadr_guard).is_none());
+    }
+
+    #[test]
+    fn inspects_multipath_nexthops_for_events_and_gateway_conflicts() {
+        use netlink_packet_route::route::RouteNextHop;
+
+        let p: Ipv6Addr = "2001:db8:cafe:1::".parse().unwrap();
+        let gw_inside: Ipv6Addr = "2001:db8:cafe:1::1".parse().unwrap();
+        let mut nh = RouteNextHop::default();
+        nh.interface_index = 10;
+        nh.attributes
+            .push(RouteAttribute::Gateway(RouteAddress::Inet6(gw_inside)));
+
+        let mut mp_default = RouteMessage::default();
+        mp_default.header.address_family = AddressFamily::Inet6;
+        mp_default.header.table = RouteHeader::RT_TABLE_MAIN;
+        mp_default.header.kind = RouteType::Unicast;
+        mp_default.header.protocol = RouteProtocol::Ra;
+        mp_default.attributes.push(RouteAttribute::MultiPath(vec![nh]));
+
+        assert!(is_relevant_route_event(&mp_default, 10));
+        assert!(!is_relevant_route_event(&mp_default, 11));
+
+        let wan_prefix = make_v6_route(
+            Some((p, 64)),
+            RouteType::Unicast,
+            RouteProtocol::Kernel,
+            RouteHeader::RT_TABLE_MAIN,
+            Some(10),
+            None,
+            Some(256),
+        );
+        let plan = compute_reconcile_plan(
+            &[wan_prefix, mp_default],
+            Some(10),
+            GuardRouteType::Blackhole,
+            95,
+            201,
+        );
+        assert!(plan.to_install.is_empty());
+        assert_eq!(plan.skipped_gateway_conflicts, vec![(p, vec![gw_inside])]);
     }
 }
