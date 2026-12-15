@@ -65,6 +65,18 @@ For a deeper look at how `wan6-loopguard` works internally (including the
 two-socket Netlink design and why it is written in Rust rather than POSIX
 shell or Python), see [DESIGN.md](DESIGN.md).
 
+## Heads-up: AI involved
+
+For full disclosure: Gemini 4 Neon proposed the initial design, which I reviewed
+and approved, and wrote the code and tests. Afterwards, Gemini 4 Carbon and
+Claude Opus 5.5 independently reviewed the implementation and found several
+edge-case bugs that were subsequently fixed. I personally reviewed the code to
+the best of my ability (though less thoroughly for the test suite) and tested it
+on a live router across several scenarios, which uncovered one more bug and led
+to a few feature additions.
+
+All said and done, in my experience this works as intended.
+
 ## Diagnostics & Built-In Safety Checks
 
 Before deploying, run the read-only diagnostics view (no root privileges
