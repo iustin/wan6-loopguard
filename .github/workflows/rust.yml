@@ -2,14 +2,14 @@ name: Rust CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
   pull_request:
-    branches: [ "main" ]
+    branches: ["main"]
   workflow_dispatch:
   # Weekly run to account for
   # changed dependencies.
   schedule:
-    - cron: '23 03 * * 0'
+    - cron: "23 03 * * 0"
 
 env:
   CARGO_TERM_COLOR: always
@@ -18,36 +18,31 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
-    - name: Install Rust
-      run: |
-        rustup update stable
-        rustup component add clippy rustfmt
-    - name: Check formatting
-      run: cargo fmt --all -- --check
-    - name: Build
-      run: cargo build --verbose --locked
-    - name: Run tests
-      run: cargo test --verbose --locked
-    - name: Run clippy
-      run: cargo clippy --all-targets --locked -- -D warnings
-    - name: Build release
-      run: cargo build --release --locked
-
-  coverage:
-    runs-on: ubuntu-latest
-    env:
-      CARGO_TERM_COLOR: always
-    steps:
       - uses: actions/checkout@v7
       - name: Install Rust
-        run: rustup update stable
+        run: |
+          rustup update stable
+          rustup component add clippy rustfmt llvm-tools-preview
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-llvm-cov
-      - name: Generate code coverage
-        run: cargo llvm-cov --all-features --workspace --codecov --output-path codecov.json
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Run tests and netns integration tests with coverage
+        run: |
+          source <(cargo llvm-cov show-env --sh)
+          cargo llvm-cov clean --workspace
+          cargo test --all-features --workspace --verbose --locked
+          sudo env "LLVM_PROFILE_FILE=$LLVM_PROFILE_FILE" \
+            unshare -n tests/netns_test.sh "${CARGO_TARGET_DIR:-target}/debug/wan6-loopguard"
+          sudo chown -R "$(id -u):$(id -g)" "$(dirname "$LLVM_PROFILE_FILE")"
+          cargo llvm-cov report --summary-only
+          cargo llvm-cov report --codecov --output-path codecov.json
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
