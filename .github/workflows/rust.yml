@@ -49,3 +49,40 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: codecov.json
           fail_ci_if_error: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+  debian-trixie:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:trixie-slim
+    steps:
+      - name: Install Debian Rust toolchain and packaged crates
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            git \
+            cargo \
+            rustc \
+            librust-gumdrop-dev \
+            librust-libc-dev \
+            librust-netlink-packet-core-dev \
+            librust-netlink-packet-route-dev \
+            librust-netlink-sys-dev
+      - uses: actions/checkout@v7
+      - name: Configure Cargo for Debian system registry
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$cargo_home"
+          cat <<'EOF' > "$cargo_home/config.toml"
+          [source.crates-io]
+          replace-with = "debian-packages"
+
+          [source.debian-packages]
+          directory = "/usr/share/cargo/registry"
+          EOF
+          rm -f Cargo.lock
+      - name: Build release against Debian Trixie crates
+        run: cargo build --release --offline
+      - name: Run tests against Debian Trixie crates
+        run: cargo test --all-features --workspace --verbose --offline
