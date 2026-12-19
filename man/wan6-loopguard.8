@@ -173,6 +173,24 @@ Useful alongside
 .B \-\-dry\-run
 or when troubleshooting PPPoE reconnects.
 .TP
+.B \-\-flush\-on\-exit
+Remove all IPv6
+.I /64
+.B blackhole
+and
+.B unreachable
+guard routes in
+.B RT_TABLE_MAIN
+tagged with
+.B \-\-proto
+when the daemon exits.
+By default, guard routes are left in place on exit so restarts, upgrades, and
+crash recoveries remain hitless without a protection gap; use
+.B \-\-flush
+manually (or enable
+.BR \-\-flush\-on\-exit )
+when removing routes on stop is desired.
+.TP
 .B \-\-diagnose
 Inspect network interfaces, link flags, active kernel/RA global
 .I /64
@@ -196,12 +214,8 @@ guard routes in
 tagged with
 .B \-\-proto
 and exit.
-Used by
-.B systemd
-.I ExecStopPost
-as a
-.BR SIGKILL /OOM
-fallback while still enforcing reserved-protocol validation.
+Useful when permanently stopping or uninstalling the service, since the daemon
+leaves guard routes in place on exit by default for hitless restarts.
 .TP
 .BR \-\-color " " \fImode\fR
 Control ANSI color output for
@@ -281,7 +295,13 @@ Handled synchronously via
 inside the main
 .BR poll (2)
 loop.
-Upon receipt,
+By default,
+.B wan6-loopguard
+exits cleanly while leaving existing guard routes in place so restarts,
+upgrades, and crash recoveries remain hitless.
+When
+.B \-\-flush\-on\-exit
+is set,
 .B wan6-loopguard
 removes all IPv6
 .I /64
@@ -292,7 +312,7 @@ guard routes in
 .B main
 tagged with
 .B \-\-proto
-and exits.
+before exiting.
 .TP
 .B SIGUSR1
 Logs a non-blocking snapshot of the daemon's internal state to

@@ -184,8 +184,9 @@ ping -6 -c 3 2606:4700:4700::1111
 | `-n, --dry-run`           | off         | Log intended route operations without modifying the routing table.                                                                                           |
 | `-f, --force`             | off         | Allow running on interfaces lacking `IFF_NOARP` and `IFF_POINTOPOINT`.                                                                                       |
 | `-v, --verbose`           | off         | Log watched-interface transitions (`appeared`/`disappeared`/`recreated`/flag changes) and no-op reconciliations.                                             |
+| `--flush-on-exit`         | off         | Remove `/64` guard routes tagged with `--proto` when the daemon exits (by default, routes are preserved across restarts and crashes).                        |
 | `--diagnose`              | off         | Print read-only diagnostic status for links and `/64` prefixes and exit.                                                                                     |
-| `--flush`                 | off         | Remove `/64` `blackhole`/`unreachable` guard routes in `main` tagged with `--proto` and exit (used by `systemd` `ExecStopPost`).                             |
+| `--flush`                 | off         | Remove `/64` `blackhole`/`unreachable` guard routes in `main` tagged with `--proto` and exit.                                                                |
 | `--color <mode>`          | `auto`      | Color mode for `--diagnose`: `auto` (TTY; honors `NO_COLOR` and `CLICOLOR_FORCE`), `always`, or `never`.                                                     |
 | `-h, --help`              | —           | Print usage and exit.                                                                                                                                        |
 | `-V, --version`           | —           | Print version and exit.                                                                                                                                      |
@@ -211,6 +212,13 @@ ping -6 -c 3 2606:4700:4700::1111
   prunes any guard routes tagged with its own `PROTO` that do not belong
   to its watched interface, two instances sharing a `PROTO` will actively
   delete each other's guard routes while running—not just on stop.
+- **Hitless restarts & route persistence:** By default, `wan6-loopguard`
+  leaves its guard routes in the kernel on exit or crash so `systemctl
+  restart`, binary upgrades, `TYPE`/`METRIC` changes, and crash recoveries
+  stay protected without a gap (the new instance reconciles existing routes
+  hitlessly). When stopping or uninstalling the service permanently, run
+  `wan6-loopguard --flush -p <proto>` to remove guard routes—or pass
+  `--flush-on-exit` if you prefer teardown on every stop.
 - **Inspecting live daemon state (`SIGUSR1`):** Send `SIGUSR1` (e.g.,
   `systemctl kill -s USR1 wan6-loopguard@ppp0`) to log a snapshot of the
   daemon's in-memory state (tracked link, guarded prefixes, reconcile and

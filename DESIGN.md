@@ -53,7 +53,7 @@ kernel RA + `systemd`.
 | Criterion                    | POSIX `sh` + `ip -6`                                                                                            | Python 3 + `ip -6`                                                                              | Synchronous Rust + `RTNETLINK`                                                                                               |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | **Event parsing**            | Fragile text scraping (`Deleted`, `table`, `via`, `dev` position, `20::/64` vs `2000::/3`).                     | JSON (`ip -j`) works for seeding; live `ip monitor` still scrapes text across older `iproute2`. | Typed Linux `RTNETLINK` binary ABI (`RouteMessage`, `RouteAttribute`, `Ipv6Addr`)—immune to CLI output changes.              |
-| **Signal & child lifecycle** | `ip monitor \| while read` hangs on `SIGTERM` or orphans `ip` without awkward FIFO/PID plumbing; no `pipefail`. | Clean `signal` + `subprocess.Popen` reaping.                                                    | Single-threaded `poll()` + `signalfd`; zero child processes, instant `SIGTERM` cleanup.                                      |
+| **Signal & child lifecycle** | `ip monitor \| while read` hangs on `SIGTERM` or orphans `ip` without awkward FIFO/PID plumbing; no `pipefail`. | Clean `signal` + `subprocess.Popen` reaping.                                                    | Single-threaded `poll()` + `signalfd`; zero child processes, clean `SIGTERM` exit (hitless by default, optional `--flush-on-exit`). |
 | **Startup race & `ENOBUFS`** | Hard to monitor before seeding; cannot easily detect Netlink overflow.                                          | Can spawn `ip monitor` before seeding; still relies on child process for overflow handling.     | Monitor socket bound _before_ initial dump; explicit `ENOBUFS` detection triggers immediate resync.                          |
 | **Runtime footprint**        | ~1–2 MB RAM, zero extra deps.                                                                                   | ~15–20 MB resident interpreter; sensitive to Python upgrades if using third-party packages.     | ~3 MB RAM, single self-contained native binary, zero async runtime (`tokio` not used).                                       |
 | **Packaging**                | No-op, any Linux machine, even busybox-only.                                                                    | Needs only Python, trivial on most machines, and a stdlib-only implementation is possible.      | Small crate tree (`libc` + `netlink-sys` + `netlink-packet-{core,route}` + `gumdrop`), all packaged in Debian 13 (`trixie`). |
@@ -119,9 +119,12 @@ Sharing one socket for both jobs causes two classic Netlink bugs:
      non-blocking snapshot of in-memory daemon state (config, tracked link,
      guarded prefixes, uptime/counters, last reconcile outcome/retry state,
      and active deduplicated warnings) without Netlink I/O and continue
-     running. On `SIGINT`/`SIGTERM`/`SIGHUP`, log shutdown, flush all `/64`
-     `blackhole`/`unreachable` guard routes in `RT_TABLE_MAIN` tagged with
-     `PROTO` via `cmd_sock`, and exit `0` (or non-zero if cleanup failed).
+     running. On `SIGINT`/`SIGTERM`/`SIGHUP`, log shutdown and exit `0`
+     while leaving guard routes in place so restarts, upgrades, and crash
+     recoveries stay hitless (or, when `--flush-on-exit` is passed, flush
+     all `/64` `blackhole`/`unreachable` guard routes in `RT_TABLE_MAIN`
+     tagged with `PROTO` via `cmd_sock` first, exiting non-zero if cleanup
+     failed).
    - **`monitor_sock` readable or `POLLERR`:** Drain all queued datagrams
      (handling multiple 4-byte-aligned Netlink messages per datagram, and
      clearing `sk_err` on `ENOBUFS`). If any event affects the watched
@@ -239,10 +242,12 @@ Modifying Linux routing tables requires only `CAP_NET_ADMIN`—not full
   `SystemCallFilter=@system-service` (cannot open IP/TCP/UDP/Unix network
   sockets or bypass seccomp via compat syscalls)
 
-In addition to `wan6-loopguard`'s own `signalfd` cleanup on `SIGTERM`,
-`ExecStopPost=-/usr/local/sbin/wan6-loopguard --flush -p ${PROTO}` acts
-as a fallback if the daemon is ever terminated with `SIGKILL` (for
-example by the OOM killer). Running `--flush` through `wan6-loopguard`
-itself (paired with `RestartPreventExitStatus=2`) guarantees that
-reserved-protocol validation is still enforced and only `/64`
-`blackhole`/`unreachable` routes in `RT_TABLE_MAIN` are ever removed.
+By default, `wan6-loopguard` and `systemd/wan6-loopguard@.service` leave
+installed guard routes in place on daemon exit or crash so restarts,
+binary upgrades, `TYPE`/`METRIC` changes, and crash recoveries remain
+hitless without an unprotected window; the restarted instance reconciles
+existing routes in place. Operators or package removal scripts that want
+to tear down guard routes run `wan6-loopguard --flush -p ${PROTO}` (which
+still enforces reserved-protocol validation and removes only `/64`
+`blackhole`/`unreachable` routes in `RT_TABLE_MAIN`), or pass
+`--flush-on-exit` to flush automatically on exit.
