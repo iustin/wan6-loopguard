@@ -1,5 +1,13 @@
 # News
 
+## Version 0.2.1
+
+*released Sun, 20 Dec 2026*
+
+Metadata-only fixup release: update the package version in `Cargo.toml`,
+`Cargo.lock`, and the `wan6-loopguard(8)` man page (which were still at
+`0.1.0` in the `v0.2.0` tag). No functional changes compared to `0.2.0`.
+
 ## Version 0.2.0
 
 *released Sat, 19 Dec 2026*
