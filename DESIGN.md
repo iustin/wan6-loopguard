@@ -108,13 +108,18 @@ Sharing one socket for both jobs causes two classic Netlink bugs:
 
 ### Startup Ordering & Race Elimination
 
-1. Block `SIGINT`, `SIGTERM`, and `SIGHUP` via `sigprocmask` and open a
-   `signalfd`.
+1. Block `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGUSR1` via `sigprocmask`
+   and open a `signalfd`.
 2. Open and bind **`monitor_sock` first**, so the kernel immediately begins
    buffering any route, address, or link changes.
 3. Open **`cmd_sock`** and run an initial full **reconciliation**.
 4. Enter `poll([monitor_sock, signalfd], timeout_ms)`:
-   - **`signalfd` readable:** Log shutdown, flush all `/64`
+   - **`signalfd` readable:** Drain all queued signals so a coalesced
+     `SIGUSR1` never swallows a termination signal. On `SIGUSR1`, log a
+     non-blocking snapshot of in-memory daemon state (config, tracked link,
+     guarded prefixes, uptime/counters, last reconcile outcome/retry state,
+     and active deduplicated warnings) without Netlink I/O and continue
+     running. On `SIGINT`/`SIGTERM`/`SIGHUP`, log shutdown, flush all `/64`
      `blackhole`/`unreachable` guard routes in `RT_TABLE_MAIN` tagged with
      `PROTO` via `cmd_sock`, and exit `0` (or non-zero if cleanup failed).
    - **`monitor_sock` readable or `POLLERR`:** Drain all queued datagrams

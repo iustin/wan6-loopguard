@@ -293,6 +293,13 @@ guard routes in
 tagged with
 .B \-\-proto
 and exits.
+.TP
+.B SIGUSR1
+Logs a non-blocking snapshot of the daemon's internal state to
+.B stderr
+(configuration, tracked link status, guarded prefixes, uptime and event
+counters, last reconciliation outcome/retry status, and active deduplicated
+warnings) without performing Netlink I/O or interrupting operation.
 .SH EXIT STATUS
 .TP
 .B 0

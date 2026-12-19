@@ -162,4 +162,22 @@ if ip -6 route show proto "$PROTO" | grep -q "2001:db8:8:1::/64"; then
 fi
 stop_daemon
 
-echo "ALL 10 NETNS INTEGRATION TESTS PASSED"
+echo "11. SIGUSR1 dumps daemon state without exiting"
+start_daemon -i wan0 -t blackhole -m 95 -p "$PROTO"
+wait_for_route "blackhole 2001:db8:4:9d00::/64 .*metric 95" || fail "9d00 guard not installed for SIGUSR1 test"
+kill -USR1 "$DAEMON_PID"
+i=0
+while [ "$i" -lt 40 ]; do
+    if grep -q "state: active_warnings=none" "$LOG_FILE"; then
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+grep -q "received SIGUSR1; dumping daemon state" "$LOG_FILE" || fail "missing SIGUSR1 header in log"
+grep -q "state: link=present .*susceptible=yes" "$LOG_FILE" || fail "missing present susceptible link in SIGUSR1 state"
+grep -q "state: guarded_prefixes=2001:db8:4:9d00::/64" "$LOG_FILE" || fail "missing guarded prefix in SIGUSR1 state"
+kill -0 "$DAEMON_PID" 2>/dev/null || fail "daemon exited after SIGUSR1"
+stop_daemon
+
+echo "ALL 11 NETNS INTEGRATION TESTS PASSED"

@@ -180,3 +180,76 @@ fn daemon_dry_run_handles_sigterm_and_sighup_cleanly() {
     spawn_and_signal(libc::SIGTERM, "SIGTERM", false);
     spawn_and_signal(libc::SIGHUP, "SIGHUP", true);
 }
+
+#[test]
+fn daemon_dry_run_dumps_state_on_sigusr1_and_continues() {
+    let mut child = Command::new(BIN)
+        .args(["-i", "nonexistent99", "--dry-run"])
+        .env("JOURNAL_STREAM", "1:2")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn wan6-loopguard");
+
+    let stderr = child.stderr.take().expect("stderr should be piped");
+    let mut reader = BufReader::new(stderr);
+    let mut log = String::new();
+
+    let read_until = |reader: &mut BufReader<_>, log: &mut String, needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read stderr");
+            assert!(
+                n > 0,
+                "daemon exited before '{needle}' appeared; stderr:\n{log}"
+            );
+            log.push_str(&line);
+            if line.contains(needle) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for '{needle}'; stderr:\n{log}"
+            );
+        }
+    };
+
+    read_until(&mut reader, &mut log, "waiting for RTNETLINK events");
+
+    let pid = child.id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+    read_until(&mut reader, &mut log, "state: active_warnings=none");
+
+    assert!(log.contains("received SIGUSR1; dumping daemon state"));
+    assert!(log.contains("state: interface='nonexistent99' type=blackhole metric=95 proto="));
+    assert!(log.contains("options=dry-run"));
+    assert!(log.contains("state: link=absent"));
+    assert!(log.contains("state: planned_prefixes=none"));
+    assert!(log.contains("reconciles=1 (failed=0)"));
+    assert!(log.contains("retry=none"));
+
+    // Send a second SIGUSR1 to verify the daemon stays alive after dumping.
+    let before_second = log.len();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+    read_until(&mut reader, &mut log, "state: active_warnings=none");
+    assert!(log[before_second..].contains("received SIGUSR1; dumping daemon state"));
+
+    // Now terminate cleanly with SIGTERM.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("read stderr");
+        if n == 0 {
+            break;
+        }
+        log.push_str(&line);
+    }
+
+    let status = child.wait().expect("wait for child");
+    assert!(
+        status.success(),
+        "expected exit 0, got {status}; stderr:\n{log}"
+    );
+    assert!(log.contains("received SIGTERM; cleaning up routes"));
+}

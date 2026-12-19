@@ -141,6 +141,9 @@ pub struct InstallOp {
 /// current kernel state.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReconcilePlan {
+    /// Safe active WAN `/64` prefixes that should be guarded after applying
+    /// this plan.
+    pub desired_prefixes: BTreeSet<Ipv6Addr>,
     /// Prefixes that need a guard route installed or replaced in place.
     pub to_install: Vec<InstallOp>,
     /// Existing guard routes tagged with our protocol that are stale or
@@ -559,6 +562,7 @@ pub fn compute_reconcile_plan(
         }
     }
 
+    plan.desired_prefixes = desired_prefixes;
     plan
 }
 

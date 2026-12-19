@@ -211,6 +211,13 @@ ping -6 -c 3 2606:4700:4700::1111
   prunes any guard routes tagged with its own `PROTO` that do not belong
   to its watched interface, two instances sharing a `PROTO` will actively
   delete each other's guard routes while running—not just on stop.
+- **Inspecting live daemon state (`SIGUSR1`):** Send `SIGUSR1` (e.g.,
+  `systemctl kill -s USR1 wan6-loopguard@ppp0`) to log a snapshot of the
+  daemon's in-memory state (tracked link, guarded prefixes, reconcile and
+  monitor counters, retry status, and active deduplicated warnings) to
+  `stderr` / `journald` without performing Netlink I/O or interrupting
+  operation. Compare with `wan6-loopguard --diagnose -i ppp0` to inspect
+  live kernel state.
 - **Static LAN `/48` or `/56` companion route:** `wan6-loopguard` only
   manages dynamic WAN `/64` prefixes. If your ISP also routes a static LAN
   allocation (such as a `/48` or `/56`) to your router, add a high-metric

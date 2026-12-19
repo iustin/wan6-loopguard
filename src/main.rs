@@ -74,7 +74,7 @@ fn format_local_timestamp() -> String {
 }
 
 /// RAII wrapper around a Linux `signalfd` for clean, race-free `SIGINT`,
-/// `SIGTERM`, and `SIGHUP` handling inside `poll()`.
+/// `SIGTERM`, `SIGHUP`, and `SIGUSR1` handling inside `poll()`.
 struct SignalFd {
     fd: OwnedFd,
 }
@@ -87,6 +87,7 @@ impl SignalFd {
             libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT);
             libc::sigaddset(mask.as_mut_ptr(), libc::SIGTERM);
             libc::sigaddset(mask.as_mut_ptr(), libc::SIGHUP);
+            libc::sigaddset(mask.as_mut_ptr(), libc::SIGUSR1);
             let mask = mask.assume_init();
 
             if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
@@ -103,9 +104,9 @@ impl SignalFd {
         }
     }
 
-    /// Drain pending signal info and return the first received signal number.
-    fn read_signal(&self) -> io::Result<Option<i32>> {
-        let mut sig_num = None;
+    /// Drain all currently pending signals from the `signalfd`.
+    fn read_signals(&self) -> io::Result<Vec<i32>> {
+        let mut signals = Vec::new();
         let mut info: libc::signalfd_siginfo = unsafe { mem::zeroed() };
         let size = mem::size_of::<libc::signalfd_siginfo>();
 
@@ -127,14 +128,57 @@ impl SignalFd {
                 }
                 return Err(err);
             }
-            if n as usize == size && sig_num.is_none() {
-                sig_num = Some(info.ssi_signo as i32);
+            if n as usize == size {
+                signals.push(info.ssi_signo as i32);
             }
             if (n as usize) < size {
                 break;
             }
         }
-        Ok(sig_num)
+        Ok(signals)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SignalAction {
+    dump_state: bool,
+    terminate: Option<i32>,
+}
+
+/// Classify a batch of drained signals so a coalesced `SIGUSR1` never
+/// swallows a pending termination signal.
+fn classify_signals(signals: &[i32]) -> SignalAction {
+    let mut action = SignalAction {
+        dump_state: false,
+        terminate: None,
+    };
+    for &sig in signals {
+        match sig {
+            libc::SIGUSR1 => action.dump_state = true,
+            _ => {
+                action.terminate.get_or_insert(sig);
+            }
+        }
+    }
+    action
+}
+
+fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else if secs < 86_400 {
+        format!("{}h{}m{}s", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!(
+            "{}d{}h{}m{}s",
+            secs / 86_400,
+            (secs % 86_400) / 3600,
+            (secs % 3600) / 60,
+            secs % 60,
+        )
     }
 }
 
@@ -318,10 +362,18 @@ struct DaemonState<'a> {
     cfg: &'a Config,
     protos: &'a ProtoTable,
     logger: &'a Logger,
+    started_at: Instant,
     tracked_link: Option<LinkInfo>,
     warned_not_susceptible: bool,
     active_warnings: BTreeSet<String>,
     last_dry_run_plan: Option<ReconcilePlan>,
+    guarded_prefixes: BTreeSet<Ipv6Addr>,
+    reconciles_total: u64,
+    reconciles_failed: u64,
+    last_reconcile_at: Option<Instant>,
+    last_reconcile_error: Option<String>,
+    monitor_events: u64,
+    monitor_resyncs: u64,
 }
 
 fn describe_link_transition(prev: Option<&LinkInfo>, next: Option<&LinkInfo>) -> Option<String> {
@@ -354,7 +406,160 @@ fn describe_link_transition(prev: Option<&LinkInfo>, next: Option<&LinkInfo>) ->
 }
 
 impl<'a> DaemonState<'a> {
+    fn new(cfg: &'a Config, protos: &'a ProtoTable, logger: &'a Logger) -> Self {
+        Self {
+            cfg,
+            protos,
+            logger,
+            started_at: Instant::now(),
+            tracked_link: None,
+            warned_not_susceptible: false,
+            active_warnings: BTreeSet::new(),
+            last_dry_run_plan: None,
+            guarded_prefixes: BTreeSet::new(),
+            reconciles_total: 0,
+            reconciles_failed: 0,
+            last_reconcile_at: None,
+            last_reconcile_error: None,
+            monitor_events: 0,
+            monitor_resyncs: 0,
+        }
+    }
+
+    fn format_state_lines(
+        &self,
+        now: Instant,
+        retry_at: Option<Instant>,
+        retry_backoff: Duration,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+
+        let mut options = Vec::new();
+        if self.cfg.dry_run {
+            options.push("dry-run");
+        }
+        if self.cfg.force {
+            options.push("force");
+        }
+        if self.cfg.verbose {
+            options.push("verbose");
+        }
+        let options_desc = if options.is_empty() {
+            "none".to_string()
+        } else {
+            options.join(",")
+        };
+        lines.push(format!(
+            "state: interface='{}' type={} metric={} proto={} options={options_desc}",
+            self.cfg.interface,
+            self.cfg.route_type,
+            self.cfg.metric,
+            self.protos.format_proto(self.cfg.proto),
+        ));
+
+        match &self.tracked_link {
+            Some(link) => {
+                let suscept = if link.is_susceptible() {
+                    "yes"
+                } else if self.cfg.force {
+                    "no (forced)"
+                } else {
+                    "no (refused)"
+                };
+                lines.push(format!(
+                    "state: link=present ifindex={} flags=[{}] susceptible={suscept}",
+                    link.index,
+                    link.format_flags(),
+                ));
+            }
+            None => lines.push("state: link=absent".to_string()),
+        }
+
+        let prefix_key = if self.cfg.dry_run {
+            "planned_prefixes"
+        } else {
+            "guarded_prefixes"
+        };
+        let prefix_val = if self.guarded_prefixes.is_empty() {
+            "none".to_string()
+        } else {
+            self.guarded_prefixes
+                .iter()
+                .map(|p| format!("{p}/64"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        lines.push(format!("state: {prefix_key}={prefix_val}"));
+
+        let uptime = format_duration(now.saturating_duration_since(self.started_at));
+        lines.push(format!(
+            "state: uptime={uptime} reconciles={} (failed={}) monitor_events={} monitor_resyncs={}",
+            self.reconciles_total,
+            self.reconciles_failed,
+            self.monitor_events,
+            self.monitor_resyncs,
+        ));
+
+        let last_reconcile = match self.last_reconcile_at {
+            None => "none".to_string(),
+            Some(ts) => {
+                let ago = format_duration(now.saturating_duration_since(ts));
+                match &self.last_reconcile_error {
+                    None => format!("{ago} ago (ok)"),
+                    Some(err) => format!("{ago} ago (error: {err})"),
+                }
+            }
+        };
+        let retry = match retry_at {
+            None => "none".to_string(),
+            Some(deadline) => {
+                let rem = format_duration(deadline.saturating_duration_since(now));
+                let next = format_duration(retry_backoff);
+                format!("in {rem} (next_backoff={next})")
+            }
+        };
+        lines.push(format!(
+            "state: last_reconcile={last_reconcile} retry={retry}"
+        ));
+
+        if self.active_warnings.is_empty() {
+            lines.push("state: active_warnings=none".to_string());
+        } else {
+            lines.push(format!(
+                "state: active_warnings ({}):",
+                self.active_warnings.len()
+            ));
+            for warn in &self.active_warnings {
+                lines.push(format!("state:   {warn}"));
+            }
+        }
+
+        lines
+    }
+
+    fn log_state(&self, now: Instant, retry_at: Option<Instant>, retry_backoff: Duration) {
+        for line in self.format_state_lines(now, retry_at, retry_backoff) {
+            self.logger.log(&line);
+        }
+    }
+
     fn reconcile<B: RouteBackend>(&mut self, client: &mut B) -> io::Result<()> {
+        let res = self.reconcile_inner(client);
+        self.reconciles_total = self.reconciles_total.saturating_add(1);
+        self.last_reconcile_at = Some(Instant::now());
+        match &res {
+            Ok(()) => {
+                self.last_reconcile_error = None;
+            }
+            Err(err) => {
+                self.reconciles_failed = self.reconciles_failed.saturating_add(1);
+                self.last_reconcile_error = Some(err.to_string());
+            }
+        }
+        res
+    }
+
+    fn reconcile_inner<B: RouteBackend>(&mut self, client: &mut B) -> io::Result<()> {
         let links = client.dump_links()?;
         let next_link = links
             .into_iter()
@@ -445,6 +650,7 @@ impl<'a> DaemonState<'a> {
 
         let proto_desc = self.protos.format_proto(self.cfg.proto);
         let mut first_err: Option<io::Error> = None;
+        let mut guarded = plan.desired_prefixes.clone();
 
         // Install/replace desired routes first, then prune stale ones so
         // metric or type changes remain hitless. Continue across individual
@@ -477,6 +683,9 @@ impl<'a> DaemonState<'a> {
                             "warning: failed to install {} {}/64 proto {proto_desc} metric {}: {err}",
                             self.cfg.route_type, op.prefix, self.cfg.metric
                         ));
+                        if !op.replace_existing {
+                            guarded.remove(&op.prefix);
+                        }
                         if first_err.is_none() {
                             first_err = Some(err);
                         }
@@ -507,6 +716,7 @@ impl<'a> DaemonState<'a> {
                             "warning: failed to remove {} {}/64 proto {proto_desc}{metric_desc}: {err}",
                             guard.kind, guard.prefix
                         ));
+                        guarded.insert(guard.prefix);
                         if first_err.is_none() {
                             first_err = Some(err);
                         }
@@ -514,6 +724,8 @@ impl<'a> DaemonState<'a> {
                 }
             }
         }
+
+        self.guarded_prefixes = guarded;
 
         if self.cfg.verbose && plan.to_install.is_empty() && plan.to_delete.is_empty() {
             self.logger.log("reconcile: no route changes");
@@ -587,15 +799,7 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
         protos.format_proto(cfg.proto),
     ));
 
-    let mut state = DaemonState {
-        cfg,
-        protos,
-        logger: &logger,
-        tracked_link: None,
-        warned_not_susceptible: false,
-        active_warnings: BTreeSet::new(),
-        last_dry_run_plan: None,
-    };
+    let mut state = DaemonState::new(cfg, protos, &logger);
 
     if let Err(err) = state.reconcile(&mut client) {
         logger.log(&format!("error: initial reconciliation failed: {err}"));
@@ -654,25 +858,49 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
             break;
         }
 
+        if (pollfds[1].revents & (libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            logger.log("error: signalfd closed unexpectedly");
+            break;
+        }
+
         if (pollfds[1].revents & libc::POLLIN) != 0 {
-            let sig = sigfd.read_signal().ok().flatten();
-            let sig_name = match sig {
-                Some(libc::SIGINT) => "SIGINT",
-                Some(libc::SIGTERM) => "SIGTERM",
-                Some(libc::SIGHUP) => "SIGHUP",
-                _ => "signal",
-            };
-            logger.log(&format!("received {sig_name}; cleaning up routes"));
-            let proto_label = protos.format_proto(cfg.proto);
-            return match client.flush_proto_routes(cfg.proto, &proto_label, cfg.dry_run, |line| {
-                logger.log(line);
-            }) {
-                Ok(_) => ExitCode::SUCCESS,
-                Err(err) => {
-                    logger.log(&format!("warning: route cleanup failed: {err}"));
-                    ExitCode::FAILURE
+            match sigfd.read_signals() {
+                Ok(signals) => {
+                    let action = classify_signals(&signals);
+                    if action.dump_state {
+                        logger.log("received SIGUSR1; dumping daemon state");
+                        state.log_state(Instant::now(), retry_at, retry_backoff);
+                    }
+                    if let Some(sig) = action.terminate {
+                        let sig_name = match sig {
+                            libc::SIGINT => "SIGINT",
+                            libc::SIGTERM => "SIGTERM",
+                            libc::SIGHUP => "SIGHUP",
+                            _ => "signal",
+                        };
+                        logger.log(&format!("received {sig_name}; cleaning up routes"));
+                        let proto_label = protos.format_proto(cfg.proto);
+                        return match client.flush_proto_routes(
+                            cfg.proto,
+                            &proto_label,
+                            cfg.dry_run,
+                            |line| {
+                                logger.log(line);
+                            },
+                        ) {
+                            Ok(_) => ExitCode::SUCCESS,
+                            Err(err) => {
+                                logger.log(&format!("warning: route cleanup failed: {err}"));
+                                ExitCode::FAILURE
+                            }
+                        };
+                    }
                 }
-            };
+                Err(err) => {
+                    logger.log(&format!("error: signalfd read failed: {err}"));
+                    break;
+                }
+            }
         }
 
         let mut needs_reconcile =
@@ -685,6 +913,7 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
             }
             MonitorPollAction::Drain => match monitor.drain_events() {
                 Ok(events) => {
+                    state.monitor_events = state.monitor_events.saturating_add(events.len() as u64);
                     let current_ifindex = state.tracked_link.as_ref().map(|l| l.index);
                     for event in &events {
                         if event_requires_reconcile(
@@ -699,16 +928,19 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
                     }
                 }
                 Err(MonitorError::Overflow) => {
+                    state.monitor_resyncs = state.monitor_resyncs.saturating_add(1);
                     logger.log("warning: RTNETLINK receive buffer overflow (ENOBUFS); resyncing");
                     needs_reconcile = true;
                 }
                 Err(MonitorError::Truncated(size)) => {
+                    state.monitor_resyncs = state.monitor_resyncs.saturating_add(1);
                     logger.log(&format!(
                         "warning: RTNETLINK monitor datagram truncated ({size} bytes); resyncing"
                     ));
                     needs_reconcile = true;
                 }
                 Err(MonitorError::Decode { msg_type, detail }) => {
+                    state.monitor_resyncs = state.monitor_resyncs.saturating_add(1);
                     let type_desc = msg_type
                         .map(|t| format!("nlmsg_type={t}"))
                         .unwrap_or_else(|| "framing".to_string());
@@ -921,15 +1153,7 @@ mod tests {
         };
         let protos = ProtoTable::default();
         let logger = Logger { timestamps: false };
-        let mut state = DaemonState {
-            cfg: &cfg,
-            protos: &protos,
-            logger: &logger,
-            tracked_link: None,
-            warned_not_susceptible: false,
-            active_warnings: BTreeSet::new(),
-            last_dry_run_plan: None,
-        };
+        let mut state = DaemonState::new(&cfg, &protos, &logger);
 
         let res = state.reconcile(&mut backend);
         assert!(
@@ -943,6 +1167,109 @@ mod tests {
         );
         assert_eq!(backend.deleted.len(), 1);
         assert_eq!(backend.deleted[0].0, p_stale);
+        assert_eq!(state.guarded_prefixes, BTreeSet::from([p2]));
+        assert_eq!(state.reconciles_total, 1);
+        assert_eq!(state.reconciles_failed, 1);
+        assert!(state.last_reconcile_error.is_some());
+    }
+
+    #[test]
+    fn classify_signals_handles_usr1_and_coalesced_termination() {
+        assert_eq!(
+            classify_signals(&[]),
+            SignalAction {
+                dump_state: false,
+                terminate: None,
+            }
+        );
+        assert_eq!(
+            classify_signals(&[libc::SIGUSR1, libc::SIGUSR1]),
+            SignalAction {
+                dump_state: true,
+                terminate: None,
+            }
+        );
+        assert_eq!(
+            classify_signals(&[libc::SIGUSR1, libc::SIGTERM]),
+            SignalAction {
+                dump_state: true,
+                terminate: Some(libc::SIGTERM),
+            }
+        );
+        assert_eq!(
+            classify_signals(&[libc::SIGINT, libc::SIGUSR1]),
+            SignalAction {
+                dump_state: true,
+                terminate: Some(libc::SIGINT),
+            }
+        );
+    }
+
+    #[test]
+    fn format_duration_renders_human_units() {
+        assert_eq!(format_duration(Duration::from_secs(0)), "0s");
+        assert_eq!(format_duration(Duration::from_secs(59)), "59s");
+        assert_eq!(format_duration(Duration::from_secs(60)), "1m0s");
+        assert_eq!(format_duration(Duration::from_secs(3661)), "1h1m1s");
+        assert_eq!(format_duration(Duration::from_secs(93_784)), "1d2h3m4s");
+    }
+
+    #[test]
+    fn format_state_lines_reports_daemon_state_and_warnings() {
+        let cfg = Config {
+            interface: "ppp0".to_string(),
+            route_type: GuardRouteType::Blackhole,
+            metric: 95,
+            proto: 201,
+            dry_run: false,
+            force: false,
+            verbose: true,
+        };
+        let protos = ProtoTable::default();
+        let logger = Logger { timestamps: false };
+        let start = Instant::now();
+        let mut state = DaemonState::new(&cfg, &protos, &logger);
+        state.started_at = start;
+        state.tracked_link = Some(LinkInfo {
+            index: 7,
+            name: "ppp0".to_string(),
+            flags: LinkFlags::Up | LinkFlags::Pointopoint | LinkFlags::Noarp,
+        });
+        state
+            .guarded_prefixes
+            .insert("2001:db8:4:9c00::".parse().unwrap());
+        state.reconciles_total = 3;
+        state.reconciles_failed = 1;
+        state.monitor_events = 12;
+        state.monitor_resyncs = 1;
+        state.last_reconcile_at = Some(start + Duration::from_secs(10));
+        state.last_reconcile_error = Some("simulated error".to_string());
+        state
+            .active_warnings
+            .insert("WARNING: example warning".to_string());
+
+        let now = start + Duration::from_secs(15);
+        let lines = state.format_state_lines(
+            now,
+            Some(now + Duration::from_secs(2)),
+            Duration::from_secs(4),
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains(
+            "state: interface='ppp0' type=blackhole metric=95 proto=201 options=verbose"
+        ));
+        assert!(joined.contains(
+            "state: link=present ifindex=7 flags=[UP, POINTOPOINT, NOARP] susceptible=yes"
+        ));
+        assert!(joined.contains("state: guarded_prefixes=2001:db8:4:9c00::/64"));
+        assert!(joined.contains(
+            "state: uptime=15s reconciles=3 (failed=1) monitor_events=12 monitor_resyncs=1"
+        ));
+        assert!(joined.contains(
+            "state: last_reconcile=5s ago (error: simulated error) retry=in 2s (next_backoff=4s)"
+        ));
+        assert!(joined.contains("state: active_warnings (1):"));
+        assert!(joined.contains("state:   WARNING: example warning"));
     }
 
     #[test]
