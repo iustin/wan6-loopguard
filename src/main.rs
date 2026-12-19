@@ -444,6 +444,9 @@ impl<'a> DaemonState<'a> {
         if self.cfg.verbose {
             options.push("verbose");
         }
+        if self.cfg.flush_on_exit {
+            options.push("flush-on-exit");
+        }
         let options_desc = if options.is_empty() {
             "none".to_string()
         } else {
@@ -878,22 +881,28 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
                             libc::SIGHUP => "SIGHUP",
                             _ => "signal",
                         };
-                        logger.log(&format!("received {sig_name}; cleaning up routes"));
-                        let proto_label = protos.format_proto(cfg.proto);
-                        return match client.flush_proto_routes(
-                            cfg.proto,
-                            &proto_label,
-                            cfg.dry_run,
-                            |line| {
-                                logger.log(line);
-                            },
-                        ) {
-                            Ok(_) => ExitCode::SUCCESS,
-                            Err(err) => {
-                                logger.log(&format!("warning: route cleanup failed: {err}"));
-                                ExitCode::FAILURE
-                            }
-                        };
+                        if cfg.flush_on_exit {
+                            logger.log(&format!("received {sig_name}; cleaning up routes"));
+                            let proto_label = protos.format_proto(cfg.proto);
+                            return match client.flush_proto_routes(
+                                cfg.proto,
+                                &proto_label,
+                                cfg.dry_run,
+                                |line| {
+                                    logger.log(line);
+                                },
+                            ) {
+                                Ok(_) => ExitCode::SUCCESS,
+                                Err(err) => {
+                                    logger.log(&format!("warning: route cleanup failed: {err}"));
+                                    ExitCode::FAILURE
+                                }
+                            };
+                        }
+                        logger.log(&format!(
+                            "received {sig_name}; exiting (preserving guard routes)"
+                        ));
+                        return ExitCode::SUCCESS;
                     }
                 }
                 Err(err) => {
@@ -975,10 +984,12 @@ fn run_daemon(cfg: &Config, protos: &ProtoTable) -> ExitCode {
         }
     }
 
-    let proto_label = protos.format_proto(cfg.proto);
-    let _ = client.flush_proto_routes(cfg.proto, &proto_label, cfg.dry_run, |line| {
-        logger.log(line)
-    });
+    if cfg.flush_on_exit {
+        let proto_label = protos.format_proto(cfg.proto);
+        let _ = client.flush_proto_routes(cfg.proto, &proto_label, cfg.dry_run, |line| {
+            logger.log(line)
+        });
+    }
     ExitCode::FAILURE
 }
 
@@ -1150,6 +1161,7 @@ mod tests {
             dry_run: false,
             force: false,
             verbose: false,
+            flush_on_exit: false,
         };
         let protos = ProtoTable::default();
         let logger = Logger { timestamps: false };
@@ -1224,6 +1236,7 @@ mod tests {
             dry_run: false,
             force: false,
             verbose: true,
+            flush_on_exit: true,
         };
         let protos = ProtoTable::default();
         let logger = Logger { timestamps: false };
@@ -1256,7 +1269,7 @@ mod tests {
         );
         let joined = lines.join("\n");
         assert!(joined.contains(
-            "state: interface='ppp0' type=blackhole metric=95 proto=201 options=verbose"
+            "state: interface='ppp0' type=blackhole metric=95 proto=201 options=verbose,flush-on-exit"
         ));
         assert!(joined.contains(
             "state: link=present ifindex=7 flags=[UP, POINTOPOINT, NOARP] susceptible=yes"

@@ -79,6 +79,7 @@ pub struct Config {
     pub dry_run: bool,
     pub force: bool,
     pub verbose: bool,
+    pub flush_on_exit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +162,13 @@ struct RawOptions {
 
     #[options(
         no_short,
+        long = "flush-on-exit",
+        help = "remove guard routes for --proto when the daemon exits"
+    )]
+    flush_on_exit: bool,
+
+    #[options(
+        no_short,
         long = "diagnose",
         help = "inspect interfaces, prefixes, gateways, and guard status"
     )]
@@ -236,9 +244,14 @@ where
     }
 
     if opts.diagnose {
-        if opts.route_type.is_some() || opts.dry_run || opts.force || opts.verbose {
+        if opts.route_type.is_some()
+            || opts.dry_run
+            || opts.force
+            || opts.verbose
+            || opts.flush_on_exit
+        {
             return Err(
-                "--type, --dry-run, --force, and --verbose cannot be used with --diagnose"
+                "--type, --dry-run, --force, --verbose, and --flush-on-exit cannot be used with --diagnose"
                     .to_string(),
             );
         }
@@ -256,10 +269,11 @@ where
             || metric.is_some()
             || opts.force
             || opts.verbose
+            || opts.flush_on_exit
             || opts.color.is_some()
         {
             return Err(
-                "--flush only accepts --proto and --dry-run (not --interface, --type, --metric, --force, --verbose, or --color)"
+                "--flush only accepts --proto and --dry-run (not --interface, --type, --metric, --force, --verbose, --flush-on-exit, or --color)"
                     .to_string(),
             );
         }
@@ -283,6 +297,7 @@ where
         dry_run: opts.dry_run,
         force: opts.force,
         verbose: opts.verbose,
+        flush_on_exit: opts.flush_on_exit,
     }))
 }
 
@@ -336,6 +351,7 @@ mod tests {
                 dry_run: false,
                 force: false,
                 verbose: false,
+                flush_on_exit: false,
             })
         );
     }
@@ -351,6 +367,7 @@ mod tests {
                 "50",
                 "-pwan6-loopguard",
                 "-nfv",
+                "--flush-on-exit",
             ],
             &protos,
         )
@@ -365,6 +382,7 @@ mod tests {
                 dry_run: true,
                 force: true,
                 verbose: true,
+                flush_on_exit: true,
             })
         );
     }
@@ -430,8 +448,10 @@ mod tests {
             vec!["--color=never"],
             vec!["--diagnose", "--dry-run"],
             vec!["--diagnose", "--verbose"],
+            vec!["--diagnose", "--flush-on-exit"],
             vec!["--flush", "-i", "ppp0"],
             vec!["--flush", "-v"],
+            vec!["--flush", "--flush-on-exit"],
             vec!["--dry-run=true"],
             vec!["--", "extra"],
             vec!["--unknown"],

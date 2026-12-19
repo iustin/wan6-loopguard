@@ -99,17 +99,17 @@ ip -6 route del 2001:db8:4:9c00::/64 dev wan0 proto kernel metric 256
 wait_for_no_route "2001:db8:4:9c00::/64" || fail "removed prefix guard not pruned"
 wait_for_route "blackhole 2001:db8:4:9d00::/64 .*metric 95" || fail "surviving prefix guard disappeared"
 
-echo "4. Clean SIGTERM route cleanup"
+echo "4. SIGTERM preserves guard routes by default"
 stop_daemon
-if [ -n "$(ip -6 route show proto "$PROTO")" ]; then
-    fail "routes left behind after SIGTERM"
-fi
+ip -6 route show proto "$PROTO" | grep -q "blackhole 2001:db8:4:9d00::/64 .*metric 95" || fail "guard route was removed on default SIGTERM"
 
-echo "5. Same-metric type switch (blackhole -> unreachable)"
-ip -6 route add blackhole 2001:db8:4:9d00::/64 proto "$PROTO" metric 95
-start_daemon -i wan0 -t unreachable -m 95 -p "$PROTO"
+echo "5. Hitless restart type switch (blackhole -> unreachable) + --flush-on-exit"
+start_daemon -i wan0 -t unreachable -m 95 -p "$PROTO" --flush-on-exit
 wait_for_route "unreachable 2001:db8:4:9d00::/64 .*metric 95" || fail "same-metric type switch failed or deleted guard"
 stop_daemon
+if [ -n "$(ip -6 route show proto "$PROTO")" ]; then
+    fail "routes left behind after SIGTERM with --flush-on-exit"
+fi
 
 echo "6. Equal RA metric does not clobber kernel/RA route"
 ip -6 route add 2001:db8:4:9e00::/64 dev wan0 proto kernel metric 95

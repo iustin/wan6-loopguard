@@ -25,6 +25,7 @@ fn help_and_version_exit_zero_on_stdout() {
     assert!(stdout.contains("Usage: wan6-loopguard"));
     assert!(stdout.contains("--diagnose"));
     assert!(stdout.contains("--flush"));
+    assert!(stdout.contains("--flush-on-exit"));
     assert!(stdout.contains("--verbose"));
     assert!(help.stderr.is_empty());
 
@@ -105,11 +106,19 @@ fn flush_dry_run_succeeds_unprivileged() {
     );
 }
 
-fn spawn_and_signal(sig: libc::c_int, expected_sig_name: &str, journal_stream: bool) {
+fn spawn_and_signal(
+    sig: libc::c_int,
+    expected_sig_name: &str,
+    journal_stream: bool,
+    flush_on_exit: bool,
+) {
     let mut cmd = Command::new(BIN);
     cmd.args(["-i", "nonexistent99", "--dry-run", "-v"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    if flush_on_exit {
+        cmd.arg("--flush-on-exit");
+    }
     if journal_stream {
         cmd.env("JOURNAL_STREAM", "1:2");
     } else {
@@ -156,9 +165,14 @@ fn spawn_and_signal(sig: libc::c_int, expected_sig_name: &str, journal_stream: b
         status.success(),
         "expected exit 0, got {status}; stderr:\n{log}"
     );
+    let expected_msg = if flush_on_exit {
+        format!("received {expected_sig_name}; cleaning up routes")
+    } else {
+        format!("received {expected_sig_name}; exiting (preserving guard routes)")
+    };
     assert!(
-        log.contains(&format!("received {expected_sig_name}; cleaning up routes")),
-        "missing shutdown log line; stderr:\n{log}"
+        log.contains(&expected_msg),
+        "missing shutdown log line '{expected_msg}'; stderr:\n{log}"
     );
 
     let first_line = log.lines().next().unwrap_or("");
@@ -177,8 +191,8 @@ fn spawn_and_signal(sig: libc::c_int, expected_sig_name: &str, journal_stream: b
 
 #[test]
 fn daemon_dry_run_handles_sigterm_and_sighup_cleanly() {
-    spawn_and_signal(libc::SIGTERM, "SIGTERM", false);
-    spawn_and_signal(libc::SIGHUP, "SIGHUP", true);
+    spawn_and_signal(libc::SIGTERM, "SIGTERM", false, false);
+    spawn_and_signal(libc::SIGHUP, "SIGHUP", true, true);
 }
 
 #[test]
@@ -251,5 +265,5 @@ fn daemon_dry_run_dumps_state_on_sigusr1_and_continues() {
         status.success(),
         "expected exit 0, got {status}; stderr:\n{log}"
     );
-    assert!(log.contains("received SIGTERM; cleaning up routes"));
+    assert!(log.contains("received SIGTERM; exiting (preserving guard routes)"));
 }
