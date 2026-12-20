@@ -2,6 +2,7 @@
 # Copyright (C) 2026 Iustin Pop
 #
 # Bash completion for wan6-loopguard(8).
+# shellcheck shell=bash
 
 _wan6_loopguard() {
     local cur prev words cword split=false
@@ -47,10 +48,10 @@ _wan6_loopguard() {
             return
             ;;
         -p|--proto)
-            local f id name _rest protos=()
+            local f id name protos=()
             for f in /usr/share/iproute2/rt_protos.d/*.conf /etc/iproute2/rt_protos.d/*.conf; do
                 [[ -r "$f" ]] || continue
-                while read -r id name _rest; do
+                while read -r id name _; do
                     [[ -z "$id" || "$id" == \#* ]] && continue
                     name="${name%%#*}"
                     [[ -z "$name" ]] && continue
@@ -74,7 +75,7 @@ _wan6_loopguard() {
             ;;
     esac
 
-    $split && return
+    [[ "$split" == true ]] && return
 
     local mode="" i
     for (( i = 1; i < cword; i++ )); do
