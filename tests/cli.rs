@@ -267,3 +267,18 @@ fn daemon_dry_run_dumps_state_on_sigusr1_and_continues() {
     );
     assert!(log.contains("received SIGTERM; exiting (preserving guard routes)"));
 }
+
+#[test]
+fn bash_completion_script_passes_functional_and_help_sync_tests() {
+    let script = format!("{}/tests/completion_test.sh", env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new("bash")
+        .args([&script, BIN])
+        .output()
+        .expect("failed to execute tests/completion_test.sh");
+    assert!(
+        out.status.success(),
+        "completion test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
