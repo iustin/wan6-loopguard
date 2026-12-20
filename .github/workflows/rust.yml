@@ -29,6 +29,10 @@ jobs:
           tool: cargo-llvm-cov
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Lint shell scripts and bash completion
+        run: |
+          bash -n completions/wan6-loopguard.bash
+          shellcheck completions/wan6-loopguard.bash tests/completion_test.sh tests/netns_test.sh
       - name: Run clippy
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Build release

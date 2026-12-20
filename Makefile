@@ -5,7 +5,7 @@ BINARY     := target/release/wan6-loopguard
 MANPAGE    := man/wan6-loopguard.8
 COMPLETION := completions/wan6-loopguard.bash
 
-.PHONY: all build release test check check-man check-completion test-netns install clean
+.PHONY: all build release test check check-man check-shell test-netns install clean
 
 all: build
 
@@ -18,13 +18,15 @@ release:
 test:
 	$(CARGO) test --locked
 
-check: check-man check-completion
+check: check-man check-shell
 	$(CARGO) fmt --all -- --check
 	$(CARGO) clippy --all-targets --locked -- -D warnings
 	$(CARGO) test --locked
 
-check-completion:
+check-shell:
 	bash -n $(COMPLETION)
+	shellcheck $(COMPLETION) tests/completion_test.sh tests/netns_test.sh
+	tests/completion_test.sh
 
 check-man:
 	lexgrog $(MANPAGE)
