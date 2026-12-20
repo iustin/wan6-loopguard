@@ -1,10 +1,11 @@
 PREFIX  ?= /usr/local
 DESTDIR ?=
 CARGO   ?= cargo
-BINARY  := target/release/wan6-loopguard
-MANPAGE := man/wan6-loopguard.8
+BINARY     := target/release/wan6-loopguard
+MANPAGE    := man/wan6-loopguard.8
+COMPLETION := completions/wan6-loopguard.bash
 
-.PHONY: all build release test check check-man test-netns install clean
+.PHONY: all build release test check check-man check-completion test-netns install clean
 
 all: build
 
@@ -17,10 +18,13 @@ release:
 test:
 	$(CARGO) test --locked
 
-check: check-man
+check: check-man check-completion
 	$(CARGO) fmt --all -- --check
 	$(CARGO) clippy --all-targets --locked -- -D warnings
 	$(CARGO) test --locked
+
+check-completion:
+	bash -n $(COMPLETION)
 
 check-man:
 	lexgrog $(MANPAGE)
@@ -35,6 +39,7 @@ test-netns: release
 install: release
 	install -D -m 0755 $(BINARY) "$(DESTDIR)$(PREFIX)/sbin/wan6-loopguard"
 	install -D -m 0644 $(MANPAGE) "$(DESTDIR)$(PREFIX)/share/man/man8/wan6-loopguard.8"
+	install -D -m 0644 $(COMPLETION) "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/wan6-loopguard"
 	install -D -m 0644 iproute2/wan6-loopguard.conf "$(DESTDIR)/etc/iproute2/rt_protos.d/wan6-loopguard.conf"
 	install -D -m 0644 systemd/wan6-loopguard@.service "$(DESTDIR)/etc/systemd/system/wan6-loopguard@.service"
 

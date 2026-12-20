@@ -150,6 +150,7 @@ log interface transitions, reconcile differences, etc.
 
 ```bash
 sudo install -m 0755 target/release/wan6-loopguard /usr/local/sbin/wan6-loopguard
+sudo install -D -m 0644 completions/wan6-loopguard.bash /usr/local/share/bash-completion/completions/wan6-loopguard
 sudo install -D -m 0644 iproute2/wan6-loopguard.conf /etc/iproute2/rt_protos.d/wan6-loopguard.conf
 sudo install -m 0644 systemd/wan6-loopguard@.service /etc/systemd/system/wan6-loopguard@.service
 sudo systemctl daemon-reload
