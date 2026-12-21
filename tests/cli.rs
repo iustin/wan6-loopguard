@@ -195,6 +195,26 @@ fn daemon_dry_run_handles_sigterm_and_sighup_cleanly() {
     spawn_and_signal(libc::SIGHUP, "SIGHUP", true, true);
 }
 
+fn read_until<R: BufRead>(reader: &mut R, log: &mut String, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("read stderr");
+        assert!(
+            n > 0,
+            "daemon exited before '{needle}' appeared; stderr:\n{log}"
+        );
+        log.push_str(&line);
+        if line.contains(needle) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for '{needle}'; stderr:\n{log}"
+        );
+    }
+}
+
 #[test]
 fn daemon_dry_run_dumps_state_on_sigusr1_and_continues() {
     let mut child = Command::new(BIN)
@@ -208,26 +228,6 @@ fn daemon_dry_run_dumps_state_on_sigusr1_and_continues() {
     let stderr = child.stderr.take().expect("stderr should be piped");
     let mut reader = BufReader::new(stderr);
     let mut log = String::new();
-
-    let read_until = |reader: &mut BufReader<_>, log: &mut String, needle: &str| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).expect("read stderr");
-            assert!(
-                n > 0,
-                "daemon exited before '{needle}' appeared; stderr:\n{log}"
-            );
-            log.push_str(&line);
-            if line.contains(needle) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for '{needle}'; stderr:\n{log}"
-            );
-        }
-    };
 
     read_until(&mut reader, &mut log, "waiting for RTNETLINK events");
 
