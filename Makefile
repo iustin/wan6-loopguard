@@ -1,27 +1,31 @@
-PREFIX  ?= /usr/local
-DESTDIR ?=
-CARGO   ?= cargo
-BINARY     := target/release/wan6-loopguard
-MANPAGE    := man/wan6-loopguard.8
-COMPLETION := completions/wan6-loopguard.bash
+PREFIX      ?= /usr/local
+DESTDIR     ?=
+CARGO       ?= cargo
+CARGO_FLAGS ?= --locked
+NORUSTFMT   ?=
+BINARY      := target/release/wan6-loopguard
+MANPAGE     := man/wan6-loopguard.8
+COMPLETION  := completions/wan6-loopguard.bash
 
 .PHONY: all build release test check check-man check-shell test-netns install clean
 
 all: build
 
 build:
-	$(CARGO) build --locked
+	$(CARGO) build $(CARGO_FLAGS)
 
 release:
-	$(CARGO) build --release --locked
+	$(CARGO) build --release $(CARGO_FLAGS)
 
 test:
-	$(CARGO) test --locked
+	$(CARGO) test $(CARGO_FLAGS)
 
 check: check-man check-shell
+ifeq ($(filter 1 true yes,$(NORUSTFMT)),)
 	$(CARGO) fmt --all -- --check
-	$(CARGO) clippy --all-targets --locked -- -D warnings
-	$(CARGO) test --locked
+endif
+	$(CARGO) clippy --all-targets $(CARGO_FLAGS) -- -D warnings
+	$(CARGO) test $(CARGO_FLAGS)
 
 check-shell:
 	bash -n $(COMPLETION)
