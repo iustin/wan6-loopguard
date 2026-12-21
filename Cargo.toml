@@ -1,6 +1,6 @@
 [package]
 name = "wan6-loopguard"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.77"
 authors = ["Iustin Pop <iustin@k1024.org>"]

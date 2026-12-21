@@ -1,5 +1,24 @@
 # News
 
+## Version 0.2.2
+
+*released Mon, 21 Dec 2026*
+
+New features and packaging improvements:
+
+- Add bash completion script (`completions/wan6-loopguard.bash`,
+  installed to `share/bash-completion/completions/wan6-loopguard`),
+  providing mode-aware option completion, live interface names from
+  `/sys/class/net`, route types, color modes, and custom `rt_protos.d`
+  protocol names, together with functional tests and `shellcheck`
+  linting in `Makefile` and CI.
+- Widen `netlink-packet-core` (`>=0.7, <0.9`), `netlink-packet-route`
+  (`>=0.21, <0.33`), and `netlink-sys` (`>=0.8, <0.10`) dependency
+  ranges so the source builds unmodified against Debian trixie, Debian
+  testing/sid, and newer crates.io releases; update `Cargo.lock` and
+  raise the minimum supported Rust version (`rust-version`) from `1.71`
+  to `1.77`.
+
 ## Version 0.2.1
 
 *released Sun, 20 Dec 2026*
