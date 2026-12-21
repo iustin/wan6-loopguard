@@ -29,14 +29,12 @@ jobs:
           tool: cargo-llvm-cov
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Lint shell scripts and bash completion
-        run: |
-          bash -n completions/wan6-loopguard.bash
-          shellcheck completions/wan6-loopguard.bash tests/completion_test.sh tests/netns_test.sh
+      - name: Check man page and shell scripts
+        run: make check-man check-shell
       - name: Run clippy
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Build release
-        run: cargo build --release --locked
+        run: make release
       - name: Run tests and netns integration tests with coverage
         run: |
           source <(cargo llvm-cov show-env --sh)
@@ -66,8 +64,13 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates \
             git \
+            make \
+            man-db \
+            groff-base \
+            shellcheck \
             cargo \
             rustc \
+            rust-clippy \
             librust-gumdrop-dev \
             librust-libc-dev \
             librust-netlink-packet-core-dev \
@@ -86,7 +89,7 @@ jobs:
           directory = "/usr/share/cargo/registry"
           EOF
           rm -f Cargo.lock
+      - name: Run checks against Debian Trixie crates
+        run: make check CARGO_FLAGS=--offline NORUSTFMT=1
       - name: Build release against Debian Trixie crates
-        run: cargo build --release --offline
-      - name: Run tests against Debian Trixie crates
-        run: cargo test --all-features --workspace --verbose --offline
+        run: make release CARGO_FLAGS=--offline
