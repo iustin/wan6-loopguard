@@ -117,7 +117,7 @@ Two safety guardrails are enforced automatically at runtime:
 
 ### Build
 
-Requires a Rust toolchain (`rustc >= 1.71`). All crate dependencies
+Requires a Rust toolchain (`rustc >= 1.77`). All crate dependencies
 (`gumdrop`, `libc`, `netlink-sys`, `netlink-packet-core`,
 `netlink-packet-route`) are also packaged in Debian 13 (`trixie`).
 
